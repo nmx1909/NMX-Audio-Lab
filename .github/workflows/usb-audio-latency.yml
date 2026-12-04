@@ -6,7 +6,7 @@ permissions:
 jobs:
   benchmark:
     runs-on: windows-2025
-    timeout-minutes: 18
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - name: Fetch pinned upstream and build benchmark
@@ -31,6 +31,7 @@ jobs:
           if ((Get-FileHash -Algorithm SHA256 $installer).Hash.ToLowerInvariant() -ne '38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a') { throw 'checksum mismatch' }
           $sig = Get-AuthenticodeSignature $installer
           Write-Host "Installer Authenticode: $($sig.Status)"
+          if ($sig.Status -ne 'Valid') { throw 'installer signature invalid' }
           $setup = Start-Process -FilePath ".\$installer" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/COMPONENTS=main,client' -Wait -PassThru
           if ($setup.ExitCode -ne 0) { throw "setup returned $($setup.ExitCode)" }
           foreach ($root in 'HKLM:', 'HKCU:') {
@@ -40,7 +41,7 @@ jobs:
               Set-ItemProperty -Path $path -Name Value -Value Allow
             }
           }
-      - name: Direct audio scaling and endurance with resource sampling
+      - name: Compare polling and MMCSS event-driven profiles
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -54,7 +55,7 @@ jobs:
           $previous = $null
           $rows = [Collections.Generic.List[object]]::new()
           try {
-            while (!$direct.HasExited -and $clock.Elapsed.TotalSeconds -lt 420) {
+            while (!$direct.HasExited -and $clock.Elapsed.TotalSeconds -lt 1100) {
               $proc = Get-Process -Id $direct.Id -ErrorAction SilentlyContinue
               if (!$proc) { break }
               $phaseLine = Get-Content results/stress.txt -ErrorAction SilentlyContinue | Where-Object { $_ -match '^PHASE_(START|END) ' } | Select-Object -Last 1

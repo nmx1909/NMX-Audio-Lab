@@ -202,12 +202,14 @@ fn serve(args: &[String]) -> Result<(), String> {
         {
             // Each worker initializes COM on its own thread; all workers and the
             // USB/IP callback still share the same Instant clock.
-            let run = |phase: &'static str, selected: &[&str], goal: u32| {
+            let run = |phase: &str, selected: &[&str], goal: u32, mode: &'static str| {
+                let phase = if stress { format!("{mode}-{phase}") } else { phase.to_owned() };
                 println!("PHASE_START phase={phase} active_devices={} marker_goal={goal}", selected.len());
                 let workers: Vec<_> = selected.iter().map(|spec| {
                     let name = format!("Probe {spec}");
                     let probe = devices.get(*spec).unwrap().1.clone();
-                    std::thread::spawn(move || wasapi::direct_latency(&name, &probe, phase, goal))
+                    let worker_phase=phase.clone();
+                    std::thread::spawn(move || wasapi::direct_latency(&name, &probe, &worker_phase, goal, mode))
                 }).collect();
                 let mut failed = vec![];
                 for worker in workers {
@@ -221,11 +223,18 @@ fn serve(args: &[String]) -> Result<(), String> {
                 failed
             };
             let all: Vec<&str> = specs.split(',').collect();
-            direct_failures.extend(run("single", &all[..1], 20));
-            direct_failures.extend(run("concurrent", &all[..3], 20));
             if stress {
-                direct_failures.extend(run("eight", &all, 20));
-                direct_failures.extend(run("endurance", &all, 120));
+                // All profiles run on the same runner, using the same devices.
+                // Keep the original strict continuity check for every phase.
+                for mode in ["polling", "event10", "event20"] {
+                    direct_failures.extend(run("single", &all[..1], 20, mode));
+                    direct_failures.extend(run("concurrent", &all[..3], 20, mode));
+                    direct_failures.extend(run("eight", &all, 20, mode));
+                    direct_failures.extend(run("endurance", &all, 120, mode));
+                }
+            } else {
+                direct_failures.extend(run("single", &all[..1], 20, "polling"));
+                direct_failures.extend(run("concurrent", &all[..3], 20, "polling"));
             }
         }
     } else {
@@ -306,6 +315,53 @@ mod wasapi {
         DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
     };
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ};
+
+    // Minimal Win32 bindings to avoid changing upstream Cargo dependencies.
+    // These handles are used only on the benchmark's render worker.
+    use std::ffi::c_void;
+    type RawHandle = *mut c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateEventW(attributes: *const c_void, manual_reset: i32, initial_state: i32, name: *const u16) -> RawHandle;
+        fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
+        fn CloseHandle(handle: RawHandle) -> i32;
+    }
+    #[link(name = "avrt")]
+    unsafe extern "system" {
+        fn AvSetMmThreadCharacteristicsW(task_name: *const u16, task_index: *mut u32) -> RawHandle;
+        fn AvRevertMmThreadCharacteristics(handle: RawHandle) -> i32;
+    }
+    struct RenderEvent(RawHandle);
+    impl RenderEvent {
+        fn new() -> Result<Self,String> {
+            let h=unsafe {CreateEventW(std::ptr::null(),0,0,std::ptr::null())};
+            if h.is_null() {Err(format!("CreateEventW: {}",std::io::Error::last_os_error()))}
+            else {Ok(Self(h))}
+        }
+        fn wait(&self) -> Result<bool,String> {
+            match unsafe {WaitForSingleObject(self.0,100)} {
+                0 => Ok(true),
+                258 => Ok(false),
+                _ => Err(format!("WaitForSingleObject: {}",std::io::Error::last_os_error())),
+            }
+        }
+    }
+    impl Drop for RenderEvent {
+        fn drop(&mut self) {unsafe {CloseHandle(self.0);}}
+    }
+    struct Mmcss(RawHandle);
+    impl Mmcss {
+        fn audio() -> Result<Self,String> {
+            let name: Vec<u16>="Audio".encode_utf16().chain(std::iter::once(0)).collect();
+            let mut index=0u32;
+            let h=unsafe {AvSetMmThreadCharacteristicsW(name.as_ptr(),&mut index)};
+            if h.is_null() {Err(format!("MMCSS Audio: {}",std::io::Error::last_os_error()))}
+            else {Ok(Self(h))}
+        }
+    }
+    impl Drop for Mmcss {
+        fn drop(&mut self) {unsafe {AvRevertMmThreadCharacteristics(self.0);}}
+    }
 
     const FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
@@ -433,12 +489,14 @@ mod wasapi {
                 if minimum == 0 || fundamental == 0 || default < minimum || default > maximum {
                     return Err("invalid engine period range".to_owned());
                 }
-                let requested = if profile == "baseline" { default } else { minimum };
+                let event_mode=matches!(profile,"event10" | "event20");
+                let requested = if profile == "baseline" || event_mode { default } else { minimum };
                 if profile == "baseline" {
                     unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, mix, None) }
                         .map_err(at("Initialize baseline"))?;
                 } else {
-                    unsafe { client3.InitializeSharedAudioStream(0, requested, mix, None) }
+                    let flags=if event_mode { 0x0004_0000 } else { 0 };
+                    unsafe { client3.InitializeSharedAudioStream(flags, requested, mix, None) }
                         .map_err(at("InitializeSharedAudioStream minimum"))?;
                 }
                 let capacity = unsafe { client.GetBufferSize() }.map_err(at("GetBufferSize"))?;
@@ -529,29 +587,66 @@ mod wasapi {
 
     // Same-process playback callback benchmark. No IAudioCaptureClient is
     // created here. This measures ingress only, not the physical output path.
-    pub(super) fn direct_latency(name: &str, probe: &super::Probe, phase: &str, goal: u32) -> Result<(), String> {
+    pub(super) fn direct_latency(name: &str, probe: &super::Probe, phase: &str, goal: u32, mode: &str) -> Result<(), String> {
+        let event_mode=matches!(mode,"event10" | "event20");
+        if !event_mode && mode!="polling" { return Err("invalid direct mode".into()); }
+        let endurance=phase.ends_with("endurance");
         let mut found = None;
         for _ in 0..60 {
             if let Ok((_, device)) = endpoint(eRender,name) { found=Some(device); break; }
             std::thread::sleep(Duration::from_millis(500));
         }
         let device = found.ok_or_else(|| format!("{name}: render endpoint missing"))?;
-        let (stream, _) = Stream::open_profile(&device,"baseline","render")?;
+        // Declare the event before the stream so it outlives the audio client.
+        let event=if event_mode {Some(RenderEvent::new()?)} else {None};
+        let profile=if event_mode {mode} else {"baseline"};
+        let (stream, period) = Stream::open_profile(&device,profile,"render")?;
+        if let Some(ev)=&event {
+            unsafe {stream.client.SetEventHandle(windows::Win32::Foundation::HANDLE(ev.0))}
+                .map_err(at("SetEventHandle"))?;
+        }
+        // MMCSS is required, not silently ignored, for the optimized profiles.
+        let _mmcss=if event_mode {Some(Mmcss::audio()?)} else {None};
         if stream.channels!=2 || stream.rate!=48000.0 { return Err("unexpected mix format".into()); }
         let rc=&stream.client;
         let render: IAudioRenderClient=unsafe {rc.GetService()}.map_err(at("render service"))?;
         let capacity=unsafe {rc.GetBufferSize()}.map_err(at("render capacity"))?;
+        let target=if mode=="event20" {960u32} else {480u32};
+        if capacity<target {return Err(format!("{name}: queue target {target} exceeds capacity {capacity}"));}
+        println!("SCHEDULER phase={phase} endpoint={name} mode={mode} event={event_mode} mmcss={event_mode} period_frames={period} queue_target_frames={target} capacity_frames={capacity}");
         *probe.marker.lock().unwrap() = super::DirectMarker::default();
         let gaps_before=probe.stats.playback_gaps.load(std::sync::atomic::Ordering::Relaxed);
+        // Prime event-driven streams before starting. Priming is outside the
+        // monitored window and does not contain a measurement marker.
+        let mut tone_frame=0u64;
+        if event_mode {
+            let data=unsafe {render.GetBuffer(target)}.map_err(at("prime buffer"))?;
+            let values=unsafe {std::slice::from_raw_parts_mut(data as *mut f32,target as usize*2)};
+            if probe.stress {
+                for stereo in values.chunks_exact_mut(2) {
+                    let value=(tone_frame as f64 * probe.tone_hz * std::f64::consts::TAU / 48000.0).sin() as f32 * 0.055;
+                    stereo[0]=value; stereo[1]=value; tone_frame+=1;
+                }
+            } else {values.fill(0.0);}
+            unsafe {render.ReleaseBuffer(target,0)}.map_err(at("prime release"))?;
+        }
         unsafe {rc.Start()}.map_err(at("render start"))?;
         let start=Instant::now();
         let mut due=Duration::from_secs(2);
-        let interval=Duration::from_millis(if phase=="endurance" {1000} else {800});
-        let limit=Duration::from_secs(if phase=="endurance" {150} else {35});
-        let mut tone_frame=0u64;
+        let interval=Duration::from_millis(if endurance {1000} else {800});
+        let limit=Duration::from_secs(if endurance {150} else {35});
+        let mut event_timeouts=0u64;
+        let mut max_wake_gap=Duration::ZERO;
+        let mut last_wake=Instant::now();
+        let mut empty_padding=0u64;
         let mut measurements=Vec::new();
         let (mut count_sent,mut missing)=(0u32,0u32);
         loop {
+            let now=Instant::now();
+            if start.elapsed()>=Duration::from_secs(2) {
+                max_wake_gap=max_wake_gap.max(now.duration_since(last_wake));
+            }
+            last_wake=now;
             let pending = {
                 let mut state=probe.marker.lock().unwrap();
                 if probe.stress && start.elapsed()>=Duration::from_secs(2) { state.monitoring=true; }
@@ -566,7 +661,8 @@ mod wasapi {
             };
             if start.elapsed()>=limit || (count_sent>=goal && !pending) {break;}
             let padding=unsafe {rc.GetCurrentPadding()}.map_err(at("padding"))?;
-            let frames=capacity.saturating_sub(padding).min(480u32.saturating_sub(padding));
+            if start.elapsed()>=Duration::from_secs(2) && padding==0 {empty_padding+=1;}
+            let frames=capacity.saturating_sub(padding).min(target.saturating_sub(padding));
             if frames>0 {
                 let marker=count_sent<goal && !pending && start.elapsed()>=due && frames>=48;
                 let data=unsafe {render.GetBuffer(frames)}.map_err(at("render buffer"))?;
@@ -588,7 +684,11 @@ mod wasapi {
                 }
                 unsafe {render.ReleaseBuffer(frames,0)}.map_err(at("render release"))?;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            if let Some(ev)=&event {
+                if !ev.wait()? {event_timeouts+=1;}
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         let (wrong,monitored,silent,max_silent,active_gaps)={
             let mut state=probe.marker.lock().unwrap();
@@ -599,6 +699,7 @@ mod wasapi {
         if probe.stress {
             println!("CONTINUITY phase={phase} endpoint={name} monitored_frames={monitored} monitored_seconds={:.3} near_silent_frames={silent} max_near_silence_ms={:.3} active_frame_gaps={active_gaps}",monitored as f64/48000.0,max_silent as f64/48.0);
         }
+        println!("SCHEDULER_RESULT phase={phase} endpoint={name} event_timeouts={event_timeouts} max_worker_wake_gap_ms={:.3} zero_padding_observations={empty_padding}",max_wake_gap.as_secs_f64()*1000.0);
         let gaps=probe.stats.playback_gaps.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(gaps_before);
         measurements.sort_by(|a,b|a.total_cmp(b));
         let p=|q:f64| if measurements.is_empty(){f64::NAN}else{measurements[((measurements.len()-1) as f64*q).ceil() as usize]};
@@ -608,9 +709,10 @@ mod wasapi {
         }
         // Keep continuity thresholds separate from marker correctness. A failed
         // continuity criterion still prints all measurements for diagnosis.
-        if probe.stress && (monitored < (if phase=="endurance" {110} else {14}) * 48000 || max_silent > 240 || active_gaps != 0) {
+        if probe.stress && (monitored < (if endurance {110} else {14}) * 48000 || max_silent > 240 || active_gaps != 0) {
             return Err(format!("{name}: continuity criterion failed (coverage, >5 ms near-silence, or frame gap)"));
         }
+        if event_timeouts!=0 {return Err(format!("{name}: {event_timeouts} audio event timeouts"));}
         Ok(())
     }
 
