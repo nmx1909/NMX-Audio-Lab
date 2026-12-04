@@ -40,13 +40,13 @@ jobs:
               Set-ItemProperty -Path $path -Name Value -Value Allow
             }
           }
-      - name: Measure one active cable and three concurrent cables
+      - name: Compare baseline and minimum shared-mode periods
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $probe = (Resolve-Path upstream/target/release/examples/nmx_latency.exe).Path
           New-Item results -ItemType Directory -Force | Out-Null
-          $server = Start-Process -FilePath $probe -ArgumentList 'serve','--devices','2x2#A,2x2#B,2x2#C','--attach','--seconds','180','--stop-file','stop.txt' -RedirectStandardOutput results/server.log -RedirectStandardError results/server.err -PassThru
+          $server = Start-Process -FilePath $probe -ArgumentList 'serve','--devices','2x2#A,2x2#B,2x2#C','--attach','--seconds','360','--stop-file','stop.txt' -RedirectStandardOutput results/server.log -RedirectStandardError results/server.err -PassThru
           try {
             $ready = $false
             for ($i=0; $i -lt 60; $i++) {
@@ -57,16 +57,22 @@ jobs:
             }
             if (!$ready) { throw 'endpoints missing' }
             $listing | Set-Content results/endpoints.txt
-            & $probe latency --endpoint 'Probe 2x2#A' --amplitude 0.25 2>&1 | Tee-Object results/single.txt
-            if ($LASTEXITCODE) { throw 'single cable benchmark failed' }
-            $jobs = @()
-            foreach ($test in @(@{id='A';amp='0.25'},@{id='B';amp='0.45'},@{id='C';amp='0.65'})) {
-              $jobs += Start-Process -FilePath $probe -ArgumentList @('latency','--endpoint',('"Probe 2x2#'+$test.id+'"'),'--amplitude',$test.amp) -RedirectStandardOutput "results/$($test.id).txt" -RedirectStandardError "results/$($test.id).err" -PassThru
+            $failedProfiles = @()
+            foreach ($profile in @('baseline','shared-min','shared-min-tight')) {
+              Write-Host "=== PROFILE $profile ==="
+              $single = Start-Process -FilePath $probe -ArgumentList @('latency','--endpoint','"Probe 2x2#A"','--amplitude','0.25','--profile',$profile) -RedirectStandardOutput "results/$profile-single.txt" -RedirectStandardError "results/$profile-single.err" -PassThru
+              if (!$single.WaitForExit(45000)) { Stop-Process -Id $single.Id -Force; $failedProfiles += "$profile single timeout" }
+              elseif ($single.ExitCode) { $failedProfiles += "$profile single failed" }
+              $jobs = @()
+              foreach ($test in @(@{id='A';amp='0.25'},@{id='B';amp='0.45'},@{id='C';amp='0.65'})) {
+                $jobs += Start-Process -FilePath $probe -ArgumentList @('latency','--endpoint',('"Probe 2x2#'+$test.id+'"'),'--amplitude',$test.amp,'--profile',$profile) -RedirectStandardOutput "results/$profile-$($test.id).txt" -RedirectStandardError "results/$profile-$($test.id).err" -PassThru
+              }
+              foreach ($job in $jobs) {
+                if (!$job.WaitForExit(45000)) { Stop-Process -Id $job.Id -Force; $failedProfiles += "$profile concurrent timeout" }
+                elseif ($job.ExitCode) { $failedProfiles += "$profile concurrent failed: $($job.Id)" }
+              }
             }
-            foreach ($job in $jobs) {
-              if (!$job.WaitForExit(45000)) { Stop-Process -Id $job.Id -Force; throw 'benchmark timeout' }
-              if ($job.ExitCode) { throw "benchmark failed: $($job.Id)" }
-            }
+            if ($failedProfiles.Count) { throw ($failedProfiles -join '; ') }
           } finally {
             New-Item stop.txt -ItemType File -Force | Out-Null
             if (!$server.WaitForExit(30000)) { Stop-Process -Id $server.Id -Force }

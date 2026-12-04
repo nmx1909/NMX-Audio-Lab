@@ -14,7 +14,15 @@ The FIFO capacity of 960 stereo frames (20 ms) is a design limit, not a measured
 
 ## Status
 
-Source prepared; Windows compile and execution not yet verified. No latency results are claimed. A failed build, missing endpoint or missing marker must be investigated before drawing conclusions.
+The baseline Windows run [47326058545](https://github.com/nmx1909/NMX-Audio-Lab/actions/runs/47326058545) succeeded: 80/80 markers, no wrong marker frames, no capture discontinuities in the measured clients, one server playback discontinuity. Single cable median 38.950 ms; concurrent A/B/C medians 36.090 / 38.404 / 37.752 ms.
+
+The next manual run compares three profiles on the same runner, each with a single active cable and three concurrent cables (240 markers total if successful):
+
+- baseline: original shared initialization and 480-frame render queue target.
+- shared-min: IAudioClient3 minimum supported shared-mode engine period, same 480-frame queue target.
+- shared-min-tight: same minimum period, render queue target clamped to 48–480 frames from the reported period.
+
+The test logs supported/default/requested periods and actual allocated capacities in frames. The FIFO limit remains unchanged to isolate host-client changes. A requested period is not a measured delay; unsupported initialization and missing markers are recorded as failures, not silently replaced with baseline. Exclusive mode, event-driven audio, CPU and long-duration load tests remain separate follow-up experiments. The new comparison has not yet been compiled or run under Windows.
 
 ## License
 

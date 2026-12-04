@@ -170,7 +170,7 @@ fn main() {
         #[cfg(windows)]
         Some("list") => wasapi::list(),
         #[cfg(windows)]
-        Some("latency") => wasapi::latency(arg(&args, "--endpoint").unwrap_or_default(), arg(&args,"--amplitude").unwrap_or("0.4").parse().unwrap_or(0.0)),
+        Some("latency") => wasapi::latency(arg(&args, "--endpoint").unwrap_or_default(), arg(&args,"--amplitude").unwrap_or("0.4").parse().unwrap_or(0.0), arg(&args,"--profile").unwrap_or("baseline")),
         #[cfg(windows)]
         Some("render-test") => wasapi::render_test(arg(&args, "--endpoint").unwrap_or_default(), exclusive),
         #[cfg(windows)]
@@ -186,10 +186,10 @@ fn main() {
 #[cfg(windows)]
 mod wasapi {
     use std::time::{Duration, Instant};
-    use windows::core::GUID;
+    use windows::core::{GUID, Interface};
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Media::Audio::{
-        eCapture, eRender, EDataFlow, IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice,
+        eCapture, eRender, EDataFlow, IAudioCaptureClient, IAudioClient, IAudioClient3, IAudioRenderClient, IMMDevice,
         IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED,
         DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
     };
@@ -301,6 +301,43 @@ mod wasapi {
             Ok(Self { client, channels: channels as usize, rate: rate as f64, exclusive })
         }
 
+        // Query the engine periods instead of assuming every device supports 1 ms.
+        fn open_profile(device: &IMMDevice, profile: &str, direction: &str) -> Result<(Self, u32), String> {
+            let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(at("Activate"))?;
+            let mix = unsafe { client.GetMixFormat() }.map_err(at("GetMixFormat"))?;
+            let m = unsafe { mix.read_unaligned() };
+            let (channels, rate, bits, tag) = (m.nChannels, m.nSamplesPerSec, m.wBitsPerSample, m.wFormatTag);
+            let float = tag == 3 || (tag == 0xfffe && unsafe {
+                std::ptr::addr_of!((*(mix as *const WAVEFORMATEXTENSIBLE)).SubFormat).read_unaligned() == FLOAT
+            });
+            let result = (|| {
+                if !float || bits != 32 || channels != 2 || rate != 48000 {
+                    return Err("benchmark requires 48 kHz stereo float mix format".to_owned());
+                }
+                let client3: IAudioClient3 = client.cast().map_err(at("IAudioClient3"))?;
+                let (mut default, mut fundamental, mut minimum, mut maximum) = (0u32, 0u32, 0u32, 0u32);
+                unsafe { client3.GetSharedModeEnginePeriod(mix, &mut default, &mut fundamental, &mut minimum, &mut maximum) }
+                    .map_err(at("GetSharedModeEnginePeriod"))?;
+                if minimum == 0 || fundamental == 0 || default < minimum || default > maximum {
+                    return Err("invalid engine period range".to_owned());
+                }
+                let requested = if profile == "baseline" { default } else { minimum };
+                if profile == "baseline" {
+                    unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, mix, None) }
+                        .map_err(at("Initialize baseline"))?;
+                } else {
+                    unsafe { client3.InitializeSharedAudioStream(0, requested, mix, None) }
+                        .map_err(at("InitializeSharedAudioStream minimum"))?;
+                }
+                let capacity = unsafe { client.GetBufferSize() }.map_err(at("GetBufferSize"))?;
+                println!("PERIOD profile={profile} direction={direction} default_frames={default} fundamental_frames={fundamental} min_frames={minimum} max_frames={maximum} requested_frames={requested} requested_ms={:.3} capacity_frames={capacity}",requested as f64/48.0);
+                Ok(requested)
+            })();
+            unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(mix.cast())) };
+            let period = result?;
+            Ok((Self { client, channels: channels as usize, rate: rate as f64, exclusive: false }, period))
+        }
+
         fn mode(&self) -> &'static str {
             if self.exclusive {
                 "exclusive"
@@ -312,17 +349,20 @@ mod wasapi {
 
     // Application-observed latency: first marker submit to first captured marker read.
     // Includes WASAPI buffers, software FIFO and polling; not hardware-to-ear latency.
-    pub fn latency(name: &str, amplitude: f32) -> Result<(), String> {
+    pub fn latency(name: &str, amplitude: f32, profile: &str) -> Result<(), String> {
+        if !matches!(profile, "baseline" | "shared-min" | "shared-min-tight") { return Err("invalid profile".into()); }
         if !(0.15..=0.75).contains(&amplitude) { return Err("invalid marker amplitude".into()); }
         let (_, out)=endpoint(eRender,name)?;
         let (_, input)=endpoint(eCapture,name)?;
-        let render_stream=Stream::open(&out,false)?;
-        let capture_stream=Stream::open(&input,false)?;
+        let (render_stream, render_period)=Stream::open_profile(&out,profile,"render")?;
+        let (capture_stream, _capture_period)=Stream::open_profile(&input,profile,"capture")?;
         if render_stream.channels!=2 || capture_stream.channels!=2 || render_stream.rate!=48000.0 || capture_stream.rate!=48000.0 { return Err("unexpected mix format".into()); }
         let rc=&render_stream.client; let cc=&capture_stream.client;
         let render: IAudioRenderClient=unsafe {rc.GetService()}.map_err(at("render service"))?;
         let capture: IAudioCaptureClient=unsafe {cc.GetService()}.map_err(at("capture service"))?;
         let capacity=unsafe {rc.GetBufferSize()}.map_err(at("render capacity"))?;
+        let target=if profile=="shared-min-tight" {render_period.clamp(48,480)} else {480};
+        println!("QUEUE profile={profile} endpoint={name} target_frames={target} capacity_frames={capacity}");
         unsafe {cc.Start()}.map_err(at("capture start"))?;
         unsafe {rc.Start()}.map_err(at("render start"))?;
         let start=Instant::now();
@@ -353,7 +393,7 @@ mod wasapi {
             if sent.is_some_and(|t|t.elapsed()>Duration::from_millis(450)) {sent=None;missing+=1;}
             let padding=unsafe {rc.GetCurrentPadding()}.map_err(at("padding"))?;
             // Keep at most 10 ms submitted where the endpoint permits it.
-            let frames=(capacity.saturating_sub(padding)).min(480u32.saturating_sub(padding));
+            let frames=(capacity.saturating_sub(padding)).min(target.saturating_sub(padding));
             if frames>0 {
                 let marker=count_sent<20 && sent.is_none() && start.elapsed()>=due && frames>=48;
                 let data=unsafe {render.GetBuffer(frames)}.map_err(at("render buffer"))?;
@@ -370,7 +410,7 @@ mod wasapi {
         if sent.is_some(){missing+=1;}
         samples.sort_by(|a,b|a.total_cmp(b));
         let p=|q:f64| if samples.is_empty(){f64::NAN}else{samples[((samples.len()-1) as f64*q).ceil() as usize]};
-        println!("RESULT endpoint={name} sent={count_sent} received={} missing={missing} wrong_marker_frames={wrong} discontinuities={flags_count} min_ms={:.3} median_ms={:.3} p95_ms={:.3} max_ms={:.3}",samples.len(),p(0.0),p(0.5),p(0.95),p(1.0));
+        println!("RESULT profile={profile} endpoint={name} sent={count_sent} received={} missing={missing} wrong_marker_frames={wrong} discontinuities={flags_count} min_ms={:.3} median_ms={:.3} p95_ms={:.3} max_ms={:.3}",samples.len(),p(0.0),p(0.5),p(0.95),p(1.0));
         if samples.len()!=20 || missing!=0 || wrong!=0 {return Err("marker integrity failed".into());}
         Ok(())
     }
