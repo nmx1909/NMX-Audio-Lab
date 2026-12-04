@@ -18,8 +18,8 @@ public static class VbPanelMenu {
 }
 '@
 Add-Type -AssemblyName System.Drawing
-function Open-VbPanel {
- $exe=(Resolve-Path vb-original/VBCABLE_ControlPanel.exe).Path
+function Open-VbPanel([string]$Path='vb-original/VBCABLE_ControlPanel.exe') {
+ $exe=(Resolve-Path -LiteralPath $Path).Path
  $sig=Get-AuthenticodeSignature $exe
  Write-Host "VB control panel signature: $($sig.Status)"
  if($sig.Status -ne 'Valid'){throw 'Control panel signature not valid'}
@@ -57,7 +57,7 @@ function Save-VbPanel($p,$file){
   $bitmap.Save([IO.Path]::GetFullPath($file),[Drawing.Imaging.ImageFormat]::Png)
  }finally{$g.Dispose();$bitmap.Dispose()}
 }
-function Set-VbLiveLatency($p,[int]$samples,$label){
+function Set-VbLiveLatency($p,[int]$samples,$label,[string]$EvidenceDir='results'){
  $p.Refresh()
  $hwnd=$p.MainWindowHandle
  $root=[VbPanelMenu]::GetMenu($hwnd)
@@ -80,11 +80,11 @@ function Set-VbLiveLatency($p,[int]$samples,$label){
   }
  }
  if($choices.Count -ne 1){throw "No unique documented live setting for $samples samples"}
- Save-VbPanel $p "results/$label-before.png"
+ Save-VbPanel $p (Join-Path $EvidenceDir "$label-before.png")
  $reply=[UIntPtr]::Zero
  $ok=[VbPanelMenu]::SendMessageTimeout($hwnd,0x111,[UIntPtr]::new([uint32]$choices[0].id),[IntPtr]::Zero,2,5000,[ref]$reply)
  if($ok -eq [IntPtr]::Zero){throw 'Live menu command did not complete'}
  Start-Sleep 2
- Save-VbPanel $p "results/$label-after.png"
+ Save-VbPanel $p (Join-Path $EvidenceDir "$label-after.png")
  Write-Host "VB_LATENCY_REQUEST samples=$samples menu=$($choices[0].name) evidence=$label-after.png status=unverified_until_panel_image_review"
 }

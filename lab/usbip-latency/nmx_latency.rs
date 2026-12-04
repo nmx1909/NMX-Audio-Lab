@@ -331,7 +331,7 @@ mod wasapi {
     // Minimal Win32 bindings to avoid changing upstream Cargo dependencies.
     // These handles are used only on the benchmark's render worker.
     use std::ffi::c_void;
-    type RawHandle = *mut c_void;
+    pub(super) type RawHandle = *mut c_void;
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateEventW(attributes: *const c_void, manual_reset: i32, initial_state: i32, name: *const u16) -> RawHandle;
@@ -344,9 +344,9 @@ mod wasapi {
         fn AvSetMmThreadCharacteristicsW(task_name: *const u16, task_index: *mut u32) -> RawHandle;
         fn AvRevertMmThreadCharacteristics(handle: RawHandle) -> i32;
     }
-    struct RenderEvent(RawHandle);
+    pub(super) struct RenderEvent(pub(super) RawHandle);
     impl RenderEvent {
-        fn new() -> Result<Self,String> {
+        pub(super) fn new() -> Result<Self,String> {
             let h=unsafe {CreateEventW(std::ptr::null(),0,0,std::ptr::null())};
             if h.is_null() {Err(format!("CreateEventW: {}",std::io::Error::last_os_error()))}
             else {Ok(Self(h))}
@@ -362,9 +362,9 @@ mod wasapi {
     impl Drop for RenderEvent {
         fn drop(&mut self) {unsafe {CloseHandle(self.0);}}
     }
-    struct Mmcss(RawHandle);
+    pub(super) struct Mmcss(RawHandle);
     impl Mmcss {
-        fn audio() -> Result<Self,String> {
+        pub(super) fn audio() -> Result<Self,String> {
             let name: Vec<u16>="Audio".encode_utf16().chain(std::iter::once(0)).collect();
             let mut index=0u32;
             let h=unsafe {AvSetMmThreadCharacteristicsW(name.as_ptr(),&mut index)};
@@ -405,7 +405,7 @@ mod wasapi {
         Ok(found)
     }
 
-    pub(super) fn endpoint(flow: EDataFlow, name: &str) -> Result<(String, IMMDevice), String> {
+    fn endpoint(flow: EDataFlow, name: &str) -> Result<(String, IMMDevice), String> {
         let all = endpoints(flow)?;
         let names: Vec<String> = all.iter().map(|(n, _)| n.clone()).collect();
         // "Speakers (Probe 2x2)": the device's whole name, not a prefix of another's (e.g. "Probe 2x2@44100")

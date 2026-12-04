@@ -8,7 +8,8 @@ param(
     [ValidateRange(2,20)][int]$Rounds = 2,
     [ValidateRange(0,32)][int]$LoadWorkers = 0,
     [switch]$TraceCpu,
-    [switch]$SavePcm
+    [switch]$SavePcm,
+    [switch]$VbLiveSweep
 )
 
 $ErrorActionPreference = 'Stop'
@@ -52,7 +53,8 @@ function Get-CpuSnapshot($ProgramId) {
     $qpc = [long][Math]::Floor([decimal]([Diagnostics.Stopwatch]::GetTimestamp()) * 10000000 / $freq)
     $ids = @($serviceIds) + @($ProgramId)
     $processes = @(Get-Process -Name audiodg -ErrorAction SilentlyContinue)
-    $processes += @(Get-Process -Id ($ids | Where-Object { $_ -gt 0 }) -ErrorAction SilentlyContinue)
+    $ids = @($ids | Where-Object { $_ -gt 0 })
+    if ($ids.Count) { $processes += @(Get-Process -Id $ids -ErrorAction SilentlyContinue) }
     foreach ($process in ($processes | Sort-Object Id -Unique)) {
         try {
             [pscustomobject]@{
@@ -68,13 +70,14 @@ function Get-CpuSnapshot($ProgramId) {
     }
 }
 
-function Invoke-Trial($Name, $Provider, $Route, $Profile, $Policy, $SignalSeed, $QueueFrames = 0) {
+function Invoke-Trial($Name, $Provider, $Route, $Profile, $Policy, $SignalSeed, $QueueFrames = 0, $Pair = '', $Exclude = $false) {
     $folder = (New-Item (Join-Path $Out $Name) -ItemType Directory).FullName
     $details = [ordered]@{
         trial = $Name; provider = $Provider; route = $Route; profile = $Profile; policy = $Policy
-        signal_seed = $SignalSeed; status = 'not-run'; exit = $null; detail = ''
+        signal_seed = $SignalSeed; paired_trial = $Pair; status = 'not-run'; exit = $null; detail = ''
         qpc_begin = $null; qpc_end = $null
         consumer = ''; quality = ''; comparability = ''; queue = ''; capture_clock = ''
+        active_render = ''; active_capture = ''; isolation = ''
         etw = if ($TraceCpu) { 'pending' } else { 'disabled' }
         vb_driver = if ($Provider -ne 'vb') { 'n/a' } elseif ($drivers) { 'hosted-unrebooted' } else { 'operator-evidence-required' }
     }
@@ -101,7 +104,8 @@ function Invoke-Trial($Name, $Provider, $Route, $Profile, $Policy, $SignalSeed, 
         $arguments = @('benchmark','--provider',$Provider,'--route',$Route,'--profile',$Profile,
             '--queue-policy',$Policy,'--out',$folder,'--seed',"$SignalSeed",'--markers',"$Markers",'--interval-ms',"$IntervalMs")
         if ($QueueFrames -gt 0) { $arguments += @('--queue-frames',"$QueueFrames") }
-        if ($SavePcm) { $arguments += '--save-pcm' }
+        if ($Exclude) { $arguments += '--check-exclusion' }
+        elseif ($SavePcm) { $arguments += '--save-pcm' }
         foreach ($arg in $arguments) { $info.ArgumentList.Add($arg) }
         $process = [Diagnostics.Process]::Start($info)
         $stdOut = $process.StandardOutput.ReadToEndAsync()
@@ -142,6 +146,9 @@ function Invoke-Trial($Name, $Provider, $Route, $Profile, $Policy, $SignalSeed, 
                 '^COMPARABILITY ' { $details.comparability = $line }
                 '^QUEUE ' { $details.queue = $line }
                 '^CAPTURE_CLOCK ' { $details.capture_clock = $line }
+                '^ISOLATION_CONTROL ' { $details.isolation = $line }
+                '^ACTIVE_PERIOD direction=render (.*)$' { $details.active_render = $Matches[1] }
+                '^ACTIVE_PERIOD direction=capture (.*)$' { $details.active_capture = $Matches[1] }
             }
         }
         if ($details.status -ne 'timeout') {
@@ -175,17 +182,33 @@ try {
         $jobs.Add((Start-Job -ScriptBlock { while ($true) { for ($j=1; $j -le 16384; $j++) { [void][Math]::Sqrt($j) } } }))
     }
     if ($jobs.Count) { Start-Sleep -Seconds 3 }
-    $profiles = if ($Mode -eq 'sweep') { @('polling','event10','event20','eventmin') } else { @('polling','eventmin') }
-    $pair = @('vb','usb')
-    if ($random.Next(2)) { [array]::Reverse($pair) }
-    foreach ($profile in $profiles) {
-        $policy = if ($profile -eq 'eventmin') { 'adaptive' } else { 'matched' }
+    $idle = @(for ($i = 0; $i -lt 4; $i++) {
+        Get-CpuSnapshot 0
+        Start-Sleep -Milliseconds 500
+    })
+    if ($idle.Count) { $idle | Export-Csv (Join-Path $Out 'pretrial-audio-cpu.csv') -NoTypeInformation }
+    $profiles = @(
+        @{ name = 'polling'; profile = 'polling'; policy = 'matched'; queue = 0 },
+        @{ name = 'eventmin'; profile = 'eventmin'; policy = 'adaptive'; queue = 0 }
+    )
+    if ($Mode -eq 'sweep') {
+        $profiles += @(
+            @{ name = 'event10'; profile = 'event10'; policy = 'matched'; queue = 0 },
+            @{ name = 'event20'; profile = 'event20'; policy = 'matched'; queue = 0 },
+            @{ name = 'eventmin-q240'; profile = 'eventmin'; policy = 'adaptive'; queue = 240 },
+            @{ name = 'eventmin-q960'; profile = 'eventmin'; policy = 'adaptive'; queue = 960 }
+        )
+    }
+    foreach ($setting in $profiles) {
+        $providers = @('vb','usb')
+        if ($random.Next(2)) { [array]::Reverse($providers) }
         for ($round = 1; $round -le $Rounds; $round++) {
             $signalSeed = $random.Next()
-            foreach ($provider in $pair) {
-                Invoke-Trial "full-$profile-r$round-$provider" $provider 'full' $profile $policy $signalSeed
+            $pairName = "full-$($setting.name)-r$round"
+            foreach ($provider in $providers) {
+                Invoke-Trial "$pairName-$provider" $provider 'full' $setting.profile $setting.policy $signalSeed $setting.queue $pairName
             }
-            [array]::Reverse($pair)
+            [array]::Reverse($providers)
         }
     }
 
@@ -205,12 +228,62 @@ try {
         }
         [array]::Reverse($taps)
     }
+    Invoke-Trial 'tap-min-endpoint-loopback' $tapProvider 'endpoint-loopback' 'eventmin' 'adaptive' ($random.Next())
+    Invoke-Trial 'tap-min-usb-direct' 'usb' 'usb-direct' 'eventmin' 'adaptive' ($random.Next())
+    Invoke-Trial 'control-process-exclusion' $tapProvider 'process-loopback' 'polling' 'matched' ($random.Next()) 0 '' $true
+
+    if ($VbLiveSweep) {
+        $evidence = (New-Item (Join-Path $Out 'vb-panel-evidence') -ItemType Directory).FullName
+        $panel = $null
+        try {
+            if (!$drivers -or !$drivers.vb.installed -or !$drivers.vb.panel) {
+                throw 'No verified vendor panel from the hosted installation'
+            }
+            . (Join-Path $PSScriptRoot 'vb-live-latency.ps1')
+            $panel = Open-VbPanel $drivers.vb.panel
+            $values = @(7168, 1536, 768, 384) | Sort-Object { $random.Next() }
+            foreach ($samples in $values) {
+                $label = "requested-current-$samples"
+                try {
+                    Set-VbLiveLatency $panel $samples $label $evidence
+                    Invoke-Trial "vb-$label" 'vb' 'full' 'eventmin' 'adaptive' ($random.Next())
+                    Save-VbPanel $panel (Join-Path $evidence "$label-posttest.png")
+                } catch {
+                    "$label unavailable: $_" | Add-Content -LiteralPath (Join-Path $evidence 'panel-status.txt')
+                }
+            }
+        } catch {
+            "Sweep unavailable: $_" | Add-Content -LiteralPath (Join-Path $evidence 'panel-status.txt')
+        } finally {
+            if ($panel -and !$panel.HasExited) { Stop-Process -Id $panel.Id -ErrorAction SilentlyContinue }
+        }
+        'Current values are requests until panel images are verified. No change to Max Latency was attempted.' |
+            Add-Content -LiteralPath (Join-Path $evidence 'panel-status.txt')
+    }
+
 } finally {
     foreach ($job in $jobs) {
         Stop-Job $job -ErrorAction SilentlyContinue
         Remove-Job $job -Force -ErrorAction SilentlyContinue
     }
     if ($rows.Count) { $rows | Export-Csv (Join-Path $Out 'trials.csv') -NoTypeInformation }
+    $pairings = $rows | Where-Object paired_trial | Group-Object paired_trial | ForEach-Object {
+        $vb = $_.Group | Where-Object provider -eq 'vb'
+        $usb = $_.Group | Where-Object provider -eq 'usb'
+        $reason = if (!$vb -or !$usb -or $vb.status -ne 'passed' -or $usb.status -ne 'passed') { 'incomplete-or-failed' }
+            elseif ($vb.policy -eq 'adaptive') { 'tuned-separate-criteria' }
+            elseif (!$vb.active_render -or !$vb.active_capture -or $vb.active_render -match 'unavailable' -or $vb.active_capture -match 'unavailable') { 'unverified-engine' }
+            elseif ($vb.active_render -ne $usb.active_render -or $vb.active_capture -ne $usb.active_capture) { 'different-engine-or-format' }
+            elseif (($vb.queue -replace ' capacity=.*','') -ne ($usb.queue -replace ' capacity=.*','')) { 'different-effective-queue' }
+            else { 'matched' }
+        [pscustomobject]@{
+            pair = $_.Name; classification = $reason; vb_status = $vb.status; usb_status = $usb.status
+            vb_render = $vb.active_render; usb_render = $usb.active_render
+            vb_capture = $vb.active_capture; usb_capture = $usb.active_capture
+            vb_queue = $vb.queue; usb_queue = $usb.queue
+        }
+    }
+    if ($pairings) { $pairings | Export-Csv (Join-Path $Out 'pairs.csv') -NoTypeInformation }
     if ($env:GITHUB_STEP_SUMMARY -and $rows.Count) {
         $summary = @('### Independent Windows audio benchmark', '', '| Trial | Outcome |', '|---|---|')
         foreach ($row in $rows) { $summary += "| $($row.trial) | $($row.status) |" }

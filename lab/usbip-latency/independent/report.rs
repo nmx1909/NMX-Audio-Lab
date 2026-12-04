@@ -503,6 +503,88 @@ mod tests {
     }
 
     #[test]
+    fn raw_report_separates_a_constant_virtual_position_clock_from_deleted_pcm() {
+        use super::super::signal::Generator;
+        let output = std::env::temp_dir().join(format!(
+            "nmx-bench-report-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&output).unwrap();
+        let code = Code::new(73);
+        let mut source = vec![[0.0; 2]; 10 * BLOCK];
+        Generator::new(code).fill(&mut source);
+        let schedule = Schedule {
+            first: 1,
+            last: 8,
+            stride: 1,
+            max_delay_ms: 650,
+        };
+        let submissions: Vec<_> = (0..10)
+            .map(|id| {
+                let frame = (id * BLOCK) as u64;
+                let qpc = 1_000_000 + frame * UNITS_PER_SECOND / u64::from(RATE);
+                Submission {
+                    frame,
+                    frames: BLOCK as u32,
+                    padding: 80,
+                    before: qpc,
+                    after: qpc + 10,
+                }
+            })
+            .collect();
+
+        for deleted in [None, Some(4)] {
+            let mut recording = Recording::new(source.len()).unwrap();
+            for (id, pcm) in source.chunks_exact(BLOCK).enumerate() {
+                if deleted == Some(id) {
+                    continue;
+                }
+                let arrival = submissions[id].before + 200_000;
+                recording.push(
+                    Packet {
+                        start: 0,
+                        frames: BLOCK,
+                        position: 0,
+                        sample_qpc: Some(arrival - 500),
+                        consumer_qpc: arrival,
+                        flags: 0,
+                    },
+                    pcm.iter().copied(),
+                );
+            }
+            let quality = analyze(&output, code, &schedule, &submissions, &recording).unwrap();
+            assert!(!quality.position_clock_available);
+            assert_eq!(quality.discontinuities, 0);
+            assert_eq!(quality.position_gaps, 0);
+            assert_eq!(
+                quality.alignment_jumps,
+                if deleted.is_some() { 2 } else { 0 }
+            );
+            assert_eq!(
+                quality.missing_blocks,
+                if deleted.is_some() { 2 } else { 0 }
+            );
+            assert_eq!(quality.clipped_samples, 0);
+            assert!(quality.min_separation.unwrap() > 100.0);
+            let markers = std::fs::read_to_string(output.join("markers.csv")).unwrap();
+            assert!(markers.lines().all(|line| line.split(',').count() == 13));
+            assert_eq!(
+                markers
+                    .lines()
+                    .filter(|line| line.contains(",Missing,"))
+                    .count(),
+                if deleted.is_some() { 2 } else { 0 }
+            );
+            assert_eq!(markers.lines().count(), 17);
+        }
+        std::fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
     fn drift_uses_position_units_and_recovers_known_offsets() {
         for ppm in [-75.0, 100.0] {
             let points = (0..60).map(|i| {

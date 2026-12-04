@@ -1,12 +1,12 @@
 use super::process_loopback;
 use super::report::{self, Packet, Recording, Schedule, Submission};
 use super::signal::{Code, Generator, BLOCK, RATE};
+use crate::wasapi::{Mmcss, RenderEvent};
 use std::collections::{BTreeMap, VecDeque};
-use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::ptr::{self, NonNull};
+use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use usbip_audio::uac2::{Uac2Config, Uac2Device, Uac2Streams};
@@ -31,13 +31,6 @@ const FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn CreateEventW(
-        attributes: *const c_void,
-        manual_reset: i32,
-        initial_state: i32,
-        name: *const u16,
-    ) -> *mut c_void;
-    fn CloseHandle(handle: *mut c_void) -> i32;
     fn WaitForMultipleObjects(
         count: u32,
         handles: *const HANDLE,
@@ -46,12 +39,6 @@ unsafe extern "system" {
     ) -> u32;
     fn QueryPerformanceCounter(value: *mut i64) -> i32;
     fn QueryPerformanceFrequency(value: *mut i64) -> i32;
-}
-
-#[link(name = "avrt")]
-unsafe extern "system" {
-    fn AvSetMmThreadCharacteristicsW(task: *const u16, index: *mut u32) -> *mut c_void;
-    fn AvRevertMmThreadCharacteristics(handle: *mut c_void) -> i32;
 }
 
 fn at(call: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -70,47 +57,6 @@ impl Com {
 impl Drop for Com {
     fn drop(&mut self) {
         unsafe { CoUninitialize() };
-    }
-}
-
-struct Event(NonNull<c_void>);
-impl Event {
-    fn new() -> Result<Self, String> {
-        let handle = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
-        NonNull::new(handle)
-            .map(Self)
-            .ok_or_else(|| format!("CreateEventW: {}", std::io::Error::last_os_error()))
-    }
-    fn handle(&self) -> HANDLE {
-        HANDLE(self.0.as_ptr())
-    }
-}
-impl Drop for Event {
-    fn drop(&mut self) {
-        unsafe { CloseHandle(self.0.as_ptr()) };
-    }
-}
-
-struct Mmcss(NonNull<c_void>);
-impl Mmcss {
-    fn new() -> Result<Self, String> {
-        let name = [
-            b'A' as u16,
-            b'u' as u16,
-            b'd' as u16,
-            b'i' as u16,
-            b'o' as u16,
-            0,
-        ];
-        let handle = unsafe { AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut 0) };
-        NonNull::new(handle)
-            .map(Self)
-            .ok_or_else(|| format!("MMCSS Audio: {}", std::io::Error::last_os_error()))
-    }
-}
-impl Drop for Mmcss {
-    fn drop(&mut self) {
-        unsafe { AvRevertMmThreadCharacteristics(self.0.as_ptr()) };
     }
 }
 
@@ -180,6 +126,7 @@ struct Options<'a> {
     schedule: Schedule,
     seconds: u64,
     save_pcm: bool,
+    check_exclusion: bool,
     min_separation: f64,
 }
 
@@ -188,9 +135,14 @@ impl<'a> Options<'a> {
         let mut args = args.iter().map(String::as_str);
         let mut values = BTreeMap::new();
         let mut save_pcm = false;
+        let mut check_exclusion = false;
         while let Some(key) = args.next() {
             if key == "--save-pcm" && !save_pcm {
                 save_pcm = true;
+                continue;
+            }
+            if key == "--check-exclusion" && !check_exclusion {
+                check_exclusion = true;
                 continue;
             }
             if !matches!(
@@ -252,6 +204,9 @@ impl<'a> Options<'a> {
             return Err(
                 "usb-direct requires --provider usb and full requires --provider usb or vb".into(),
             );
+        }
+        if check_exclusion && (route != Route::ProcessLoopback || save_pcm) {
+            return Err("--check-exclusion requires process-loopback without --save-pcm".into());
         }
         let profile = match get("--profile", "polling") {
             "polling" => Profile::Polling,
@@ -319,6 +274,7 @@ impl<'a> Options<'a> {
             },
             seconds,
             save_pcm,
+            check_exclusion,
             min_separation: f64::from(min_separation),
         })
     }
@@ -534,7 +490,7 @@ impl Encoding {
 
 struct Stream {
     client: IAudioClient,
-    event: Option<Event>,
+    event: Option<RenderEvent>,
     capacity: u32,
     encoding: Encoding,
     started: bool,
@@ -546,12 +502,13 @@ impl Stream {
         device: Option<&IMMDevice>,
         route: Option<Route>,
         profile: Profile,
+        check_exclusion: bool,
     ) -> Result<Self, String> {
         let process_capture = route == Some(Route::ProcessLoopback);
         let endpoint_loopback = route == Some(Route::EndpointLoopback);
         let loopback = process_capture || endpoint_loopback;
         let client: IAudioClient = if process_capture {
-            process_loopback::activate(std::process::id())?
+            process_loopback::activate(std::process::id(), check_exclusion)?
         } else {
             let device = device.ok_or("audio endpoint required")?;
             let id = unsafe { device.GetId() }.map_err(at("endpoint ID"))?;
@@ -565,7 +522,7 @@ impl Stream {
                 .map_err(at("endpoint Activate IAudioClient"))?
         };
         let event = if profile.event() {
-            Some(Event::new()?)
+            Some(RenderEvent::new()?)
         } else {
             None
         };
@@ -628,7 +585,7 @@ impl Stream {
             .map_err(at("shared IAudioClient Initialize"))?;
         }
         if let Some(event) = &event {
-            unsafe { client.SetEventHandle(event.handle()) }.map_err(at("SetEventHandle"))?;
+            unsafe { client.SetEventHandle(HANDLE(event.0)) }.map_err(at("SetEventHandle"))?;
         }
         let capacity = unsafe { client.GetBufferSize() }.map_err(at("GetBufferSize"))?;
         let bits = format.wBitsPerSample;
@@ -798,16 +755,8 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         Route::EndpointLoopback => Some(render_device.clone()),
         _ => None,
     };
-    let mut render_stream = Stream::open("render", Some(&render_device), None, opts.profile)
+    let mut render_stream = Stream::open("render", Some(&render_device), None, opts.profile, false)
         .map_err(|error| format!("render setup: {error}"))?;
-    let mut capture_stream = if opts.route == Route::UsbDirect {
-        None
-    } else {
-        Some(
-            Stream::open("capture", input.as_ref(), Some(opts.route), opts.profile)
-                .map_err(|error| format!("capture setup: {error}"))?,
-        )
-    };
     let queue = super::queue_target(render_stream.capacity, opts.queue, opts.matched)?;
     println!(
         "QUEUE requested={} effective={queue} capacity={} capped={}",
@@ -815,6 +764,21 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         render_stream.capacity,
         queue != opts.queue
     );
+
+    let mut capture_stream = if opts.route == Route::UsbDirect {
+        None
+    } else {
+        Some(
+            Stream::open(
+                "capture",
+                input.as_ref(),
+                Some(opts.route),
+                opts.profile,
+                opts.check_exclusion,
+            )
+            .map_err(|error| format!("capture setup: {error}"))?,
+        )
+    };
 
     let render: IAudioRenderClient =
         unsafe { render_stream.client.GetService() }.map_err(at("IAudioRenderClient"))?;
@@ -844,7 +808,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let mut longest_wake = Duration::ZERO;
     let mut zero_padding = 0u64;
     let finished_frame = u64::from(opts.schedule.last + 1) * BLOCK as u64;
-    let _mmcss = opts.profile.event().then(Mmcss::new).transpose()?;
+    let _mmcss = opts.profile.event().then(Mmcss::audio).transpose()?;
     sent.push(render_frames(&render, clock, &mut generator, queue, 0)?);
     if let Some(input) = &mut capture_stream {
         input.start()?;
@@ -862,10 +826,10 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let mut tail_start = None;
     let mut handles = Vec::with_capacity(2);
     if let Some(event) = &render_stream.event {
-        handles.push(event.handle());
+        handles.push(HANDLE(event.0));
     }
     if let Some(event) = capture_stream.as_ref().and_then(|s| s.event.as_ref()) {
-        handles.push(event.handle());
+        handles.push(HANDLE(event.0));
     }
 
     let streaming = (|| -> Result<(), String> {
@@ -961,6 +925,27 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     export_clock(&opts.output, &clock_samples, frequency)
         .map_err(|e| format!("render clock CSV: {e}"))?;
     let recording = recording.ok_or("no recording")?;
+    if opts.check_exclusion {
+        streaming?;
+        render_stop?;
+        capture_stop?;
+        let known_blocks = (0..2)
+            .map(|channel| code.decode(&recording.pcm, channel).len())
+            .sum::<usize>();
+        let sufficient_frames =
+            finished_frame.saturating_sub(u64::from(opts.schedule.first) * BLOCK as u64);
+        println!("ISOLATION_CONTROL mode=exclude_this_process_tree known_blocks={known_blocks} recorded_frames={} expected_recording_at_least={sufficient_frames}", recording.pcm.len());
+        if known_blocks != 0
+            || tail_start.is_none()
+            || (recording.pcm.len() as u64) < sufficient_frames
+            || recording.discarded_frames > 0
+        {
+            return Err(
+                "process loopback exclusion control failed or lacked capture coverage".into(),
+            );
+        }
+        return Ok(());
+    }
     if opts.save_pcm {
         report::save_pcm(&opts.output, &recording.pcm).map_err(|e| format!("PCM write: {e}"))?;
     }

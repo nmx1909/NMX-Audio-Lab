@@ -2,6 +2,10 @@
 
 Standalone experimental Windows USB audio latency benchmark. This repository contains only the measurement harness and its manual workflow, not an audio mixer or a product driver.
 
+## Independent Windows benchmark
+
+The new `benchmark` subcommand uses the same coded signal on signed VB-CABLE and USB/IP full loopbacks, WASAPI render-endpoint and process-tree loopbacks, and direct USB/IP ingress. The manual **Independent Windows audio benchmark** workflow records raw traces and keeps the full and tap comparisons separate. See the [method, evidence and run instructions](lab/usbip-latency/INDEPENDENT-BENCHMARK.md). The sections below retain the original experiments and their historical context.
+
 ## Run
 
 Open **Actions → USB audio latency lab → Run workflow** on the main branch. The workflow runs on a disposable standard GitHub-hosted Windows runner (`windows-2025`), not on your PC. No test-signing, Secure Boot changes or signature-enforcement bypass. No scheduled or push-triggered runs.

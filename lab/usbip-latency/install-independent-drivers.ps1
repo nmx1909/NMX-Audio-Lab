@@ -30,7 +30,7 @@ function Invoke-VerifiedInstaller($File, $Arguments) {
 
 $state = [ordered]@{
     usb = [ordered]@{ installed = $false; restarted = $false; detail = '' }
-    vb = [ordered]@{ installed = $false; restarted = $false; detail = '' }
+    vb = [ordered]@{ installed = $false; restarted = $false; detail = ''; panel = '' }
 }
 try {
     $usb = Get-VerifiedDownload 'https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/USBip-0.9.8.1-x64.exe' 'USBip-0.9.8.1-x64.exe' '38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a'
@@ -53,6 +53,7 @@ try {
     $code = Invoke-VerifiedInstaller $setup @('-i', '-h')
     if ($code -notin @(0,3010)) { throw "VB-CABLE installer exited $code" }
     $state.vb.installed = $true
+    $state.vb.panel = Join-Path $vb 'VBCABLE_ControlPanel.exe'
     $state.vb.detail = "VB-CABLE Pack 46 installer exit $code. Vendor-required reboot has not been performed."
 } catch {
     $state.vb.detail = "$_"
