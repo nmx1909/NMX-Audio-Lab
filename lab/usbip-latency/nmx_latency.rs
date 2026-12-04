@@ -55,7 +55,7 @@ impl Uac2Streams for Probe {
     }
 
     fn capture(&self, _frame: u64, samples: &mut [i32]) {
-        let mut fifo=self.fifo.lock().unwrap(); for s in samples { *s=fifo.pop_front().unwrap_or(0); }
+        let mut fifo=self.fifo.lock().unwrap(); for s in samples.iter_mut() { *s=fifo.pop_front().unwrap_or(0); }
         self.stats.capture_frames.fetch_add((samples.len() / self.capture_channels) as u64, Ordering::Relaxed);
     }
 }
