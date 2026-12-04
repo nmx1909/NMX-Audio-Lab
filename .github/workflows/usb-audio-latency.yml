@@ -1,0 +1,80 @@
+name: USB audio latency lab
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned upstream and build benchmark
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git clone https://github.com/network-audio/usbip-audio.git upstream
+          if ($LASTEXITCODE) { throw 'clone failed' }
+          git -C upstream checkout --detach 58032ab0664ffec1d0c178f40a3a69359c21f597
+          if ($LASTEXITCODE) { throw 'checkout failed' }
+          Copy-Item lab/usbip-latency/nmx_latency.rs upstream/examples/nmx_latency.rs
+          Push-Location upstream
+          cargo build --release --example nmx_latency
+          if ($LASTEXITCODE) { throw 'build failed' }
+          Pop-Location
+      - name: Install pinned USB/IP driver on disposable runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = 'USBip-0.9.8.1-x64.exe'
+          Invoke-WebRequest -Uri "https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/$installer" -OutFile $installer
+          if ((Get-FileHash -Algorithm SHA256 $installer).Hash.ToLowerInvariant() -ne '38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a') { throw 'checksum mismatch' }
+          $sig = Get-AuthenticodeSignature $installer
+          Write-Host "Installer Authenticode: $($sig.Status)"
+          $setup = Start-Process -FilePath ".\$installer" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/COMPONENTS=main,client' -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "setup returned $($setup.ExitCode)" }
+          foreach ($root in 'HKLM:', 'HKCU:') {
+            foreach ($key in 'microphone','microphone\NonPackaged') {
+              $path = "$root\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\$key"
+              New-Item -Path $path -Force | Out-Null
+              Set-ItemProperty -Path $path -Name Value -Value Allow
+            }
+          }
+      - name: Measure one active cable and three concurrent cables
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $probe = (Resolve-Path upstream/target/release/examples/nmx_latency.exe).Path
+          New-Item results -ItemType Directory -Force | Out-Null
+          $server = Start-Process -FilePath $probe -ArgumentList 'serve','--devices','2x2#A,2x2#B,2x2#C','--attach','--seconds','180','--stop-file','stop.txt' -RedirectStandardOutput results/server.log -RedirectStandardError results/server.err -PassThru
+          try {
+            $ready = $false
+            for ($i=0; $i -lt 60; $i++) {
+              if ($server.HasExited) { throw 'server exited' }
+              $listing = & $probe list | Out-String
+              if (($listing -match 'Probe 2x2#A') -and ($listing -match 'Probe 2x2#B') -and ($listing -match 'Probe 2x2#C') -and (Select-String results/server.log -Pattern '^ready' -Quiet)) { $ready=$true; break }
+              Start-Sleep 1
+            }
+            if (!$ready) { throw 'endpoints missing' }
+            $listing | Set-Content results/endpoints.txt
+            & $probe latency --endpoint 'Probe 2x2#A' --amplitude 0.25 2>&1 | Tee-Object results/single.txt
+            if ($LASTEXITCODE) { throw 'single cable benchmark failed' }
+            $jobs = @()
+            foreach ($test in @(@{id='A';amp='0.25'},@{id='B';amp='0.45'},@{id='C';amp='0.65'})) {
+              $jobs += Start-Process -FilePath $probe -ArgumentList @('latency','--endpoint',('"Probe 2x2#'+$test.id+'"'),'--amplitude',$test.amp) -RedirectStandardOutput "results/$($test.id).txt" -RedirectStandardError "results/$($test.id).err" -PassThru
+            }
+            foreach ($job in $jobs) {
+              if (!$job.WaitForExit(45000)) { Stop-Process -Id $job.Id -Force; throw 'benchmark timeout' }
+              if ($job.ExitCode) { throw "benchmark failed: $($job.Id)" }
+            }
+          } finally {
+            New-Item stop.txt -ItemType File -Force | Out-Null
+            if (!$server.WaitForExit(30000)) { Stop-Process -Id $server.Id -Force }
+            Get-ChildItem results -File | ForEach-Object { Write-Host $_.Name; Get-Content $_ }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: usb-audio-latency-results
+          path: results/
+          retention-days: 7
