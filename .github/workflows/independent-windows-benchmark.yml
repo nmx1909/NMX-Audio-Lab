@@ -1,0 +1,75 @@
+name: Independent Windows audio benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Quick paired benchmark or expanded engine-period sweep
+        type: choice
+        options: [quick, sweep]
+        default: quick
+      trace_cpu:
+        description: Record system-wide CPU ETW traces
+        type: boolean
+        default: false
+      load_workers:
+        description: Number of synthetic CPU load workers (0 for idle)
+        type: number
+        default: 0
+  # Allows the executable workflow to be validated on the development branch
+  # before it is present on the default branch.
+  push:
+    branches: [dev/independent-windows-benchmark]
+    paths:
+      - '.github/workflows/independent-windows-benchmark.yml'
+      - 'lab/usbip-latency/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: independent-audio-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build and unit-test the pinned Windows probe
+        run: |
+          New-Item results -ItemType Directory -Force | Out-Null
+          git clone https://github.com/network-audio/usbip-audio.git upstream
+          if ($LASTEXITCODE) { throw 'upstream clone failed' }
+          git -C upstream checkout --detach 58032ab0664ffec1d0c178f40a3a69359c21f597
+          if ($LASTEXITCODE) { throw 'upstream checkout failed' }
+          Copy-Item lab/usbip-latency/nmx_latency.rs upstream/examples/nmx_latency.rs
+          Copy-Item lab/usbip-latency/independent upstream/examples/independent -Recurse
+          rustup toolchain install 1.88.0 --profile minimal
+          if ($LASTEXITCODE) { throw 'pinned Rust toolchain unavailable' }
+          cargo +1.88.0 test --locked --release --manifest-path upstream/Cargo.toml --example nmx_latency
+          if ($LASTEXITCODE) { throw 'probe tests failed' }
+          cargo +1.88.0 build --locked --release --manifest-path upstream/Cargo.toml --example nmx_latency
+          if ($LASTEXITCODE) { throw 'probe build failed' }
+          Write-Host '::notice title=Windows probe::Native release build and Rust probe tests passed'
+      - name: Install original signed drivers
+        run: ./lab/usbip-latency/install-independent-drivers.ps1 -Out results
+      - name: Run paired loopbacks and separate signal taps
+        env:
+          NMX_MODE: ${{ inputs.mode || 'quick' }}
+          NMX_TRACE_CPU: ${{ inputs.trace_cpu || false }}
+          NMX_LOAD_WORKERS: ${{ inputs.load_workers || 0 }}
+        run: |
+          ./lab/usbip-latency/run-independent-benchmark.ps1 `
+            -Probe upstream/target/release/examples/nmx_latency.exe -Out results `
+            -Mode $env:NMX_MODE -TraceCpu:($env:NMX_TRACE_CPU -eq 'true') -LoadWorkers ([int]$env:NMX_LOAD_WORKERS)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: independent-windows-audio-results
+          path: results/
+          retention-days: 7

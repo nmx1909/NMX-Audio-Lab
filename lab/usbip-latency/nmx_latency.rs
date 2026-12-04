@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 use usbip_audio::uac2::{Uac2Config, Uac2Device, Uac2Streams};
 use usbip_audio::{usbip_exe, MonotonicClock, Server};
 
+#[cfg(any(windows, test))]
+mod independent;
+
 const DEFAULT_RATE: u32 = 48000;
 
 #[derive(Default)]
@@ -296,6 +299,8 @@ fn main() {
         #[cfg(windows)]
         Some("list") => wasapi::list(),
         #[cfg(windows)]
+        Some("benchmark") => independent::run(&args[1..]),
+        #[cfg(windows)]
         Some("compare-loopback") => wasapi::compare_loopback(arg(&args,"--render").unwrap_or_default(),arg(&args,"--capture").unwrap_or_default(),arg(&args,"--profile").unwrap_or("polling"),args.iter().any(|a|a=="--capture-render")),
         #[cfg(windows)]
         Some("latency") => wasapi::latency(arg(&args, "--endpoint").unwrap_or_default(), arg(&args,"--amplitude").unwrap_or("0.4").parse().unwrap_or(0.0), arg(&args,"--profile").unwrap_or("baseline")),
@@ -303,7 +308,7 @@ fn main() {
         Some("render-test") => wasapi::render_test(arg(&args, "--endpoint").unwrap_or_default(), exclusive),
         #[cfg(windows)]
         Some("capture-test") => wasapi::capture_test(arg(&args, "--endpoint").unwrap_or_default(), exclusive),
-        _ => Err("usage: uac2_probe serve|list|render-test|capture-test ...".into()),
+        _ => Err("usage: nmx_latency benchmark|serve|list|latency|compare-loopback|render-test|capture-test ...".into()),
     };
     if let Err(e) = result {
         eprintln!("error: {e}");
@@ -383,6 +388,10 @@ mod wasapi {
 
     fn endpoints(flow: EDataFlow) -> Result<Vec<(String, IMMDevice)>, String> {
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().map_err(e)?;
+        list_initialized_endpoints(flow)
+    }
+
+    pub(super) fn list_initialized_endpoints(flow: EDataFlow) -> Result<Vec<(String, IMMDevice)>, String> {
         let enumerator: IMMDeviceEnumerator =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(e)?;
         let collection = unsafe { enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) }.map_err(e)?;
@@ -396,7 +405,7 @@ mod wasapi {
         Ok(found)
     }
 
-    fn endpoint(flow: EDataFlow, name: &str) -> Result<(String, IMMDevice), String> {
+    pub(super) fn endpoint(flow: EDataFlow, name: &str) -> Result<(String, IMMDevice), String> {
         let all = endpoints(flow)?;
         let names: Vec<String> = all.iter().map(|(n, _)| n.clone()).collect();
         // "Speakers (Probe 2x2)": the device's whole name, not a prefix of another's (e.g. "Probe 2x2@44100")
@@ -669,8 +678,9 @@ mod wasapi {
         let capture:IAudioCaptureClient=unsafe {cc.GetService()}.map_err(at("capture service"))?;
         let cap=unsafe {rc.GetBufferSize()}.map_err(at("render capacity"))?;
         let target=if profile=="event20"{960u32}else{480u32};
-        println!("FAIR_PROFILE profile={profile} queue_target_frames={target} mmcss={event_mode}");
-        if cap<target{return Err("comparison render capacity too small".into());}
+        let requested_target=target;
+        let target=super::independent::queue_target(cap,requested_target,profile!="eventmin")?;
+        println!("FAIR_PROFILE profile={profile} requested_queue_frames={requested_target} queue_target_frames={target} capacity_frames={cap} mmcss={event_mode}");
         let mut frame=0u64;
         let amplitude=0.18f32;
         // Same prime for both loopback providers.

@@ -18,6 +18,7 @@ jobs:
           git -C upstream checkout --detach 58032ab0664ffec1d0c178f40a3a69359c21f597
           if ($LASTEXITCODE) { throw 'checkout failed' }
           Copy-Item lab/usbip-latency/nmx_latency.rs upstream/examples/nmx_latency.rs
+          Copy-Item lab/usbip-latency/independent upstream/examples/independent -Recurse
           Push-Location upstream
           cargo build --release --example nmx_latency
           if ($LASTEXITCODE) { throw 'build failed' }
