@@ -40,7 +40,7 @@ jobs:
               Set-ItemProperty -Path $path -Name Value -Value Allow
             }
           }
-      - name: Compare baseline and minimum shared-mode periods
+      - name: Reference loopback on one and three cables
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -58,7 +58,7 @@ jobs:
             if (!$ready) { throw 'endpoints missing' }
             $listing | Set-Content results/endpoints.txt
             $failedProfiles = @()
-            foreach ($profile in @('baseline','shared-min','shared-min-tight')) {
+            foreach ($profile in @('baseline')) {
               Write-Host "=== PROFILE $profile ==="
               $single = Start-Process -FilePath $probe -ArgumentList @('latency','--endpoint','"Probe 2x2#A"','--amplitude','0.25','--profile',$profile) -RedirectStandardOutput "results/$profile-single.txt" -RedirectStandardError "results/$profile-single.err" -PassThru
               if (!$single.WaitForExit(45000)) { Stop-Process -Id $single.Id -Force; $failedProfiles += "$profile single timeout" }
@@ -77,6 +77,20 @@ jobs:
             New-Item stop.txt -ItemType File -Force | Out-Null
             if (!$server.WaitForExit(30000)) { Stop-Process -Id $server.Id -Force }
             Get-ChildItem results -File | ForEach-Object { Write-Host $_.Name; Get-Content $_ }
+          }
+      - name: Measure direct USB playback callback without recording client
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $probe = (Resolve-Path upstream/target/release/examples/nmx_latency.exe).Path
+          New-Item results -ItemType Directory -Force | Out-Null
+          $direct = Start-Process -FilePath $probe -ArgumentList @('serve','--devices','2x2#A,2x2#B,2x2#C','--attach','--direct-benchmark') -RedirectStandardOutput results/direct.txt -RedirectStandardError results/direct.err -PassThru
+          try {
+            if (!$direct.WaitForExit(180000)) { Stop-Process -Id $direct.Id -Force; throw 'direct benchmark timeout' }
+            if ($direct.ExitCode) { throw "direct benchmark failed: $($direct.ExitCode)" }
+          } finally {
+            Get-Content results/direct.txt
+            Get-Content results/direct.err
           }
       - uses: actions/upload-artifact@v4
         if: always()

@@ -27,3 +27,9 @@ The test logs supported/default/requested periods and actual allocated capacitie
 ## License
 
 The adapted example is MIT-licensed; see [upstream copyright and license](lab/usbip-latency/LICENSE-upstream.txt). The USB/IP driver is separately distributed and is not included in this repository.
+
+## Direct-ingress experiment (next run)
+
+Run [3](https://github.com/nmx1909/NMX-Audio-Lab/actions/runs/47327053986) reported 480 frames (10 ms) as the sole shared engine period. All 240 markers arrived; the three concurrent channel medians averaged 33.32 / 35.80 / 32.73 ms for baseline / shared-min / shared-min-tight. The latter two settings were effectively identical (480-frame queue and period); their difference is not a demonstrated optimization. Two capture and ten server playback discontinuities were logged.
+
+The next workflow repeats the baseline loopback and then runs a separate server with direct-only ingress, one active cable followed by three concurrent cables. The direct worker and USB playback callback live in the same process, use the same monotonic clock, and measure from submission just before ReleaseBuffer to callback entry. No capture client is opened and no playback samples are copied into the loopback FIFO during this phase. The expected total is 80 reference plus 80 direct markers. Reported gaps include possible stream-start boundaries. This measures ingress to the experimental software process, not NMX IPC, physical device playback, Link network latency, or CPU load. Sparse markers are not a full audio fidelity or sustained stress test. The direct implementation has not yet been built or executed on Windows.
