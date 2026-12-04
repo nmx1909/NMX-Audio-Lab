@@ -117,7 +117,6 @@ enum Status {
     Inverted,
     Duplicate,
     Reordered,
-    TimestampError,
     Unexpected,
 }
 
@@ -126,7 +125,6 @@ fn classify(
     output: usize,
     already_seen: bool,
     position: Option<u32>,
-    bad_timestamp: bool,
     delay: Option<f64>,
     max_delay_ms: u32,
 ) -> Status {
@@ -136,7 +134,6 @@ fn classify(
         Some(_) if detection.inverted => Status::Inverted,
         Some(_) if already_seen => Status::Duplicate,
         Some(_) if position.is_some_and(|id| id > detection.id) => Status::Reordered,
-        Some(_) if bad_timestamp => Status::TimestampError,
         Some(value) if value < 0.0 => Status::Early,
         Some(value) if value > f64::from(max_delay_ms) => Status::Late,
         Some(_) => Status::Matched,
@@ -161,8 +158,13 @@ pub(super) struct Quality {
     pub(super) missing_blocks: u64,
     pub(super) longest_missing_blocks: u64,
     pub(super) discontinuities: u64,
+    pub(super) position_gaps: u64,
+    pub(super) position_clock_available: bool,
     pub(super) bad_timestamps: u64,
     pub(super) min_separation: Option<f64>,
+    pub(super) max_residual_db: Option<f64>,
+    pub(super) clipped_samples: u64,
+    pub(super) early_sample_times: u64,
 }
 
 pub(super) fn analyze(
@@ -207,7 +209,7 @@ pub(super) fn analyze(
     let mut blocks = csv(
         path,
         "blocks.csv",
-        "output,source,id,offset,score,inverted,status,alignment_error_frames,separation_db",
+        "output,source,id,offset,score,inverted,status,alignment_error_frames,separation_db,gain_db,residual_db,clipped_samples",
     )?;
     let mut markers = csv(path, "markers.csv", "output,source,id,status,source_frame,render_release_offset_frames,render_before_qpc_100ns,render_after_qpc_100ns,sample_qpc_100ns,consumer_first_qpc_100ns,consumer_last_qpc_100ns,sample_from_release_ms,consumer_from_release_ms")?;
 
@@ -218,17 +220,25 @@ pub(super) fn analyze(
     let monitor_end = submission(submissions, schedule.last).map_or(u64::MAX, |row| {
         row.after + u64::from(schedule.max_delay_ms) * 10_000
     });
+    let monitored_packets = || {
+        recording
+            .packets
+            .iter()
+            .filter(|packet| (monitor_start..=monitor_end).contains(&packet.consumer_qpc))
+    };
+    let first_position = monitored_packets().next().map(|packet| packet.position);
+    quality.position_clock_available = first_position
+        .is_some_and(|first| monitored_packets().any(|packet| packet.position != first));
     let mut previous = None;
-    for packet in &recording.packets {
-        if (monitor_start..=monitor_end).contains(&packet.consumer_qpc) {
-            if packet.flags & (DISCONTINUITY | NULL_DATA) != 0
-                || previous.is_some_and(|end| end != packet.position)
-            {
-                quality.discontinuities += 1;
-            }
-            if packet.flags & BAD_TIMESTAMP != 0 {
-                quality.bad_timestamps += 1;
-            }
+    for packet in monitored_packets() {
+        if packet.flags & (DISCONTINUITY | NULL_DATA) != 0 {
+            quality.discontinuities += 1;
+        }
+        if quality.position_clock_available && previous.is_some_and(|end| end != packet.position) {
+            quality.position_gaps += 1;
+        }
+        if packet.flags & BAD_TIMESTAMP != 0 {
+            quality.bad_timestamps += 1;
         }
         previous = Some(packet.position + packet.frames as u64);
     }
@@ -253,31 +263,41 @@ pub(super) fn analyze(
                 .zip(sent)
                 .map(|(p, s)| milliseconds(p.consumer_qpc, s.before));
             let sample_delay = sample_qpc.zip(sent).map(|(t, s)| milliseconds(t, s.before));
-            let seen = in_range
-                && std::mem::replace(
-                    &mut classified[(detection.id - schedule.first) as usize],
-                    true,
-                );
+            let seen = if in_range {
+                let index = (detection.id - schedule.first) as usize;
+                classified[index] = true;
+                coverage[index]
+            } else {
+                false
+            };
             let status = classify(
                 &detection,
                 output,
                 seen,
                 last_valid.map(|(id, _)| id),
-                at.is_some_and(|p| p.flags & BAD_TIMESTAMP != 0),
                 application_delay,
                 schedule.max_delay_ms,
             );
             let mut alignment = None;
-            let mut separation = None;
+            let mut fidelity = None;
             if status == Status::Matched {
                 let index = (detection.id - schedule.first) as usize;
                 coverage[index] = true;
-                separation =
-                    Some(code.separation_db(&recording.pcm, detection.start, output, detection.id));
-                if let Some(db) = separation {
-                    quality.min_separation =
-                        Some(quality.min_separation.map_or(db, |old| old.min(db)));
-                }
+                let measured = code.fidelity(&recording.pcm, detection.start, output, detection.id);
+                let separation = measured.separation_db;
+                let residual = measured.residual_db;
+                quality.min_separation = Some(
+                    quality
+                        .min_separation
+                        .map_or(separation, |old| old.min(separation)),
+                );
+                quality.max_residual_db = Some(
+                    quality
+                        .max_residual_db
+                        .map_or(residual, |old| old.max(residual)),
+                );
+                quality.clipped_samples += u64::from(measured.clipped);
+                fidelity = Some(measured);
                 if let Some((id, offset)) = last_valid {
                     let span = i64::from(detection.id - id);
                     let difference = detection.start as i64 - offset - span * BLOCK as i64;
@@ -295,21 +315,30 @@ pub(super) fn analyze(
             }
             writeln!(
                 blocks,
-                "{output},{},{},{},{:.6},{},{status:?},{},{}",
+                "{output},{},{},{},{:.6},{},{status:?},{},{},{},{},{}",
                 detection.source,
                 detection.id,
                 detection.start,
                 detection.score,
                 detection.inverted,
                 number(alignment),
-                number(separation)
+                number(fidelity.as_ref().map(|m| m.separation_db)),
+                number(fidelity.as_ref().map(|m| m.gain_db)),
+                number(fidelity.as_ref().map(|m| m.residual_db)),
+                number(fidelity.as_ref().map(|m| m.clipped))
             )?;
             if !schedule.marker(detection.id) {
                 continue;
             }
             if status == Status::Matched {
                 consumer_delays.extend(application_delay);
-                sample_delays.extend(sample_delay);
+                if let Some(delay) = sample_delay {
+                    if delay < 0.0 {
+                        quality.early_sample_times += 1;
+                    } else {
+                        sample_delays.push(delay);
+                    }
+                }
             } else {
                 quality.bad_markers += 1;
             }
@@ -359,21 +388,24 @@ pub(super) fn analyze(
 
     summarize("consumer", &mut consumer_delays);
     summarize("packet_sample", &mut sample_delays);
-    let points = recording.packets.iter().filter_map(|p| {
-        let timestamp = p.sample_qpc?;
-        ((monitor_start..=monitor_end).contains(&timestamp) && p.flags & BAD_TIMESTAMP == 0)
-            .then_some((timestamp, p.position))
-    });
+    let points = monitored_packets()
+        .filter_map(|p| (p.flags & BAD_TIMESTAMP == 0).then_some((p.sample_qpc?, p.position)));
+    let capture_drift = quality
+        .position_clock_available
+        .then(|| drift_ppm(points, u64::from(RATE)))
+        .flatten();
+    let preview: Vec<_> = monitored_packets()
+        .take(6)
+        .map(|p| (p.position, p.frames, p.flags))
+        .collect();
+    println!("CAPTURE_CLOCK position_clock_available={} drift_ppm={} first_position_frames_flags={preview:?}",
+        quality.position_clock_available, number(capture_drift));
     println!(
-        "CAPTURE_CLOCK drift_ppm={}",
-        number(drift_ppm(points, u64::from(RATE)))
-    );
-    println!(
-        "QUALITY bad_markers={} bad_blocks={} channel_blocks_missing={} longest_missing_ms={:.3} alignment_jumps={} packet_discontinuities={} timestamp_errors={} min_separation_db={} recording_discarded_frames={}",
+        "QUALITY bad_markers={} bad_blocks={} channel_blocks_missing={} longest_missing_ms={:.3} alignment_jumps={} packet_discontinuities={} position_gaps={} position_clock_available={} timestamp_errors={} min_separation_db={} max_residual_db={} clipped_samples={} early_sample_qpc={} recording_discarded_frames={}",
         quality.bad_markers, quality.bad_blocks, quality.missing_blocks,
         quality.longest_missing_blocks as f64 * BLOCK as f64 * 1000.0 / f64::from(RATE),
-        quality.alignment_jumps, quality.discontinuities, quality.bad_timestamps,
-        number(quality.min_separation), recording.discarded_frames,
+        quality.alignment_jumps, quality.discontinuities, quality.position_gaps, quality.position_clock_available, quality.bad_timestamps,
+        number(quality.min_separation), number(quality.max_residual_db), quality.clipped_samples, quality.early_sample_times, recording.discarded_frames,
     );
     Ok(quality)
 }
@@ -429,38 +461,26 @@ mod tests {
             score: 1.0,
             inverted: false,
         };
-        let status = |found: &Detection, seen, max, bad, delay| classify(found, 0, seen, max, bad, delay, 650);
+        let status =
+            |found: &Detection, seen, max, delay| classify(found, 0, seen, max, delay, 650);
         assert_eq!(
-            status(&detection, false, Some(7), false, Some(20.0)),
+            status(&detection, false, Some(7), Some(20.0)),
             Status::Matched
         );
+        assert_eq!(status(&detection, false, None, None), Status::Unexpected);
+        assert_eq!(status(&detection, false, None, Some(-0.2)), Status::Early);
+        assert_eq!(status(&detection, false, None, Some(650.1)), Status::Late);
         assert_eq!(
-            status(&detection, false, None, false, None),
-            Status::Unexpected
-        );
-        assert_eq!(
-            status(&detection, false, None, false, Some(-0.2)),
-            Status::Early
-        );
-        assert_eq!(
-            status(&detection, false, None, false, Some(650.1)),
-            Status::Late
-        );
-        assert_eq!(
-            status(&detection, true, Some(8), false, Some(40.0)),
+            status(&detection, true, Some(8), Some(40.0)),
             Status::Duplicate
         );
         assert_eq!(
-            status(&detection, false, Some(9), false, Some(40.0)),
+            status(&detection, false, Some(9), Some(40.0)),
             Status::Reordered
-        );
-        assert_eq!(
-            status(&detection, false, None, true, Some(40.0)),
-            Status::TimestampError
         );
         detection.source = 1;
         assert_eq!(
-            status(&detection, false, None, false, Some(40.0)),
+            status(&detection, false, None, Some(40.0)),
             Status::WrongChannel
         );
     }

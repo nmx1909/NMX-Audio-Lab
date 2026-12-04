@@ -798,16 +798,15 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         Route::EndpointLoopback => Some(render_device.clone()),
         _ => None,
     };
-    let mut render_stream = Stream::open("render", Some(&render_device), None, opts.profile)?;
+    let mut render_stream = Stream::open("render", Some(&render_device), None, opts.profile)
+        .map_err(|error| format!("render setup: {error}"))?;
     let mut capture_stream = if opts.route == Route::UsbDirect {
         None
     } else {
-        Some(Stream::open(
-            "capture",
-            input.as_ref(),
-            Some(opts.route),
-            opts.profile,
-        )?)
+        Some(
+            Stream::open("capture", input.as_ref(), Some(opts.route), opts.profile)
+                .map_err(|error| format!("capture setup: {error}"))?,
+        )
     };
     let queue = super::queue_target(render_stream.capacity, opts.queue, opts.matched)?;
     println!(
@@ -978,7 +977,10 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         || quality.missing_blocks > 0
         || quality.alignment_jumps > 0
         || quality.discontinuities > 0
+        || quality.position_gaps > 0
+        || (!quality.position_clock_available && opts.route != Route::ProcessLoopback)
         || quality.bad_timestamps > 0
+        || quality.clipped_samples > 0
         || quality
             .min_separation
             .is_none_or(|value| value < opts.min_separation)

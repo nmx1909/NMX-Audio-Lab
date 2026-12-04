@@ -148,15 +148,16 @@ impl Code {
 
     // Fit both source codes together so their finite cross-correlation is not
     // mistaken for leakage. Measure both outputs at the same captured frame.
-    pub(super) fn separation_db(
+    pub(super) fn fidelity(
         self,
         pcm: &[[f32; 2]],
         start: usize,
         output: usize,
         id: u32,
-    ) -> f64 {
+    ) -> Fidelity {
         let reference = self.block(id);
-        let (mut ll, mut lr, mut rr, mut ly, mut ry) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        let (mut ll, mut lr, mut rr, mut ly, mut ry, mut yy) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let mut clipped = 0;
         for (x, y) in reference.iter().zip(&pcm[start..start + BLOCK]) {
             let (l, r, y) = (f64::from(x[0]), f64::from(x[1]), f64::from(y[output]));
             ll += l * l;
@@ -164,10 +165,24 @@ impl Code {
             lr += l * r;
             ly += l * y;
             ry += r * y;
+            yy += y * y;
+            clipped += u32::from(y.abs() >= 0.999);
         }
-        let gains = [rr * ly - lr * ry, ll * ry - lr * ly];
+        let determinant = ll * rr - lr * lr;
+        let gains = [
+            (rr * ly - lr * ry) / determinant,
+            (ll * ry - lr * ly) / determinant,
+        ];
+        let main_gain = gains[output].abs();
         let ratio = (gains[1 - output] / gains[output]).abs();
-        -20.0 * ratio.max(1e-8).log10()
+        let residual = (yy - gains[0] * ly - gains[1] * ry).max(0.0);
+        let signal = gains[output].powi(2) * [ll, rr][output];
+        Fidelity {
+            separation_db: -20.0 * ratio.max(1e-8).log10(),
+            gain_db: 20.0 * main_gain.max(1e-8).log10(),
+            residual_db: 10.0 * (residual / signal).max(1e-16).log10(),
+            clipped,
+        }
     }
 }
 
@@ -209,6 +224,13 @@ pub(super) struct Detection {
     pub(super) source: usize,
     pub(super) score: f32,
     pub(super) inverted: bool,
+}
+
+pub(super) struct Fidelity {
+    pub(super) separation_db: f64,
+    pub(super) gain_db: f64,
+    pub(super) residual_db: f64,
+    pub(super) clipped: u32,
 }
 
 pub(super) struct Generator {
@@ -269,8 +291,22 @@ mod tests {
                 );
             }
         }
-        assert!((code.separation_db(&recording, 173 + 3 * BLOCK, 0, 3) - 20.0).abs() < 0.5);
-        assert!((code.separation_db(&recording, 173 + 3 * BLOCK, 1, 3) - 13.98).abs() < 0.5);
+        assert!(
+            (code
+                .fidelity(&recording, 173 + 3 * BLOCK, 0, 3)
+                .separation_db
+                - 20.0)
+                .abs()
+                < 0.5
+        );
+        assert!(
+            (code
+                .fidelity(&recording, 173 + 3 * BLOCK, 1, 3)
+                .separation_db
+                - 13.98)
+                .abs()
+                < 0.5
+        );
     }
 
     #[test]
@@ -287,6 +323,34 @@ mod tests {
             found.iter().map(|block| block.id).collect::<Vec<_>>(),
             [0, 1, 3, 4, 4, 5, 6, 7]
         );
+    }
+
+    #[test]
+    fn tracks_fractional_delay_and_drift_across_code_boundaries() {
+        let code = Code::new(73);
+        let original = pcm(code, 101);
+        let mut recording = Vec::new();
+        for index in 0..(BLOCK * 100 + 50) {
+            let source = index as f64 / 1.0001 - 17.4;
+            if source < 0.0 {
+                recording.push([0.0; 2]);
+                continue;
+            }
+            let previous = source as usize;
+            let fraction = (source - previous as f64) as f32;
+            recording.push(std::array::from_fn(|c| {
+                original[previous][c] * (1.0 - fraction) + original[previous + 1][c] * fraction
+            }));
+        }
+        for channel in 0..2 {
+            let detected = code.decode(&recording, channel);
+            assert!(detected.len() >= 100);
+            for (id, block) in detected.iter().take(100).enumerate() {
+                let position = (id * BLOCK) as f64 * 1.0001 + 17.4;
+                assert_eq!(block.id, id as u32);
+                assert!((block.start as f64 - position).abs() <= 1.0);
+            }
+        }
     }
 
     #[test]

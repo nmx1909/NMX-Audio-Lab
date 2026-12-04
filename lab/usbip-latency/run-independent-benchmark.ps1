@@ -74,7 +74,7 @@ function Invoke-Trial($Name, $Provider, $Route, $Profile, $Policy, $SignalSeed, 
         trial = $Name; provider = $Provider; route = $Route; profile = $Profile; policy = $Policy
         signal_seed = $SignalSeed; status = 'not-run'; exit = $null; detail = ''
         qpc_begin = $null; qpc_end = $null
-        consumer = ''; quality = ''; comparability = ''; queue = ''
+        consumer = ''; quality = ''; comparability = ''; queue = ''; capture_clock = ''
         etw = if ($TraceCpu) { 'pending' } else { 'disabled' }
         vb_driver = if ($Provider -ne 'vb') { 'n/a' } elseif ($drivers) { 'hosted-unrebooted' } else { 'operator-evidence-required' }
     }
@@ -141,11 +141,13 @@ function Invoke-Trial($Name, $Provider, $Route, $Profile, $Policy, $SignalSeed, 
                 '^LATENCY kind=consumer ' { $details.consumer = $line }
                 '^COMPARABILITY ' { $details.comparability = $line }
                 '^QUEUE ' { $details.queue = $line }
+                '^CAPTURE_CLOCK ' { $details.capture_clock = $line }
             }
         }
         if ($details.status -ne 'timeout') {
             $details.status = if ($details.exit -eq 0) { 'passed' }
-                elseif ($stderrText -match 'profile unavailable|InitializeSharedAudioStream \(period may be locked\)') { 'unsupported-profile' }
+                elseif ($stderrText -match 'capture setup:[^\r\n]*0x80070005') { 'capture-access-denied' }
+                elseif ($stderrText -match 'profile unavailable|0x8889002[89]') { 'unsupported-profile' }
                 elseif ($details.quality) { 'quality-failure' }
                 else { 'setup-failure' }
         }

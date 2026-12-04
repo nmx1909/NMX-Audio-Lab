@@ -67,6 +67,19 @@ jobs:
           ./lab/usbip-latency/run-independent-benchmark.ps1 `
             -Probe upstream/target/release/examples/nmx_latency.exe -Out results `
             -Mode $env:NMX_MODE -TraceCpu:($env:NMX_TRACE_CPU -eq 'true') -LoadWorkers ([int]$env:NMX_LOAD_WORKERS)
+      - name: Record tap outcomes and matched-group availability
+        if: always()
+        run: |
+          if (!(Test-Path results/trials.csv)) { return }
+          $rows = Import-Csv results/trials.csv
+          foreach ($trial in ($rows | Where-Object route -ne 'full')) {
+            $line = "$($trial.status) $($trial.detail) $($trial.consumer) $($trial.quality) $($trial.capture_clock)"
+            $line = ($line -replace '[\r\n]+',' ').Replace('%','%25')
+            Write-Host "::notice title=$($trial.trial)::$line"
+          }
+          $groups = $rows | Where-Object route -eq 'full' | Group-Object status
+          $line = ($groups | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' '
+          Write-Host "::notice title=Full loopback outcomes::$line"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
