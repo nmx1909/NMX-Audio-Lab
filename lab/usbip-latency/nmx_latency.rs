@@ -28,6 +28,13 @@ struct DirectMarker {
     submitted: Option<Instant>,
     arrived: Option<Duration>,
     wrong_frames: u64,
+    monitoring: bool,
+    monitored_frames: u64,
+    near_silent_frames: u64,
+    silent_run: u64,
+    max_silent_run: u64,
+    active_next_frame: Option<u64>,
+    active_gaps: u64,
 }
 
 struct Probe {
@@ -37,6 +44,8 @@ struct Probe {
     stats: Stats,
     fifo: Mutex<VecDeque<i32>>,
     direct_only: bool,
+    stress: bool,
+    tone_hz: f64,
     amplitude: f32,
     marker: Mutex<DirectMarker>,
 }
@@ -50,16 +59,33 @@ impl Uac2Streams for Probe {
             let at = Instant::now();
             let mut matched = false;
             let mut wrong = 0u64;
+            let tolerance = if self.stress { 0.030 } else { 0.07 };
             for pair in samples.chunks_exact(2) {
                 let l = pair[0] as f32 / i32::MAX as f32;
                 let r = pair[1] as f32 / i32::MAX as f32;
                 if l > 0.10 && r < -0.10 {
-                    if (l-self.amplitude).abs()<0.07 && (r+self.amplitude).abs()<0.07 { matched=true; }
+                    if (l-self.amplitude).abs()<tolerance && (r+self.amplitude).abs()<tolerance { matched=true; }
                     else { wrong+=1; }
                 }
             }
-            if matched || wrong != 0 {
+            if self.stress || matched || wrong != 0 {
                 let mut marker = self.marker.lock().unwrap();
+                if self.stress && marker.monitoring {
+                    if marker.active_next_frame.is_some_and(|next| next != frame) {
+                        marker.active_gaps += 1;
+                    }
+                    marker.active_next_frame = Some(frame + (samples.len()/2) as u64);
+                    for pair in samples.chunks_exact(2) {
+                        marker.monitored_frames += 1;
+                        // A low-level sine has very short zero crossings. A long
+                        // run of near-zero stereo samples indicates a possible dropout.
+                        if (pair[0] as i64).abs() < 4_294_967 && (pair[1] as i64).abs() < 4_294_967 {
+                            marker.near_silent_frames += 1;
+                            marker.silent_run += 1;
+                            marker.max_silent_run = marker.max_silent_run.max(marker.silent_run);
+                        } else { marker.silent_run=0; }
+                    }
+                }
                 marker.wrong_frames += wrong;
                 if matched && marker.arrived.is_none() {
                     if let Some(t) = marker.submitted {
@@ -102,11 +128,16 @@ fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 fn serve(args: &[String]) -> Result<(), String> {
-    let direct = args.iter().any(|a| a == "--direct-benchmark");
+    let stress = args.iter().any(|a| a == "--stress-benchmark");
+    let direct = stress || args.iter().any(|a| a == "--direct-benchmark");
     if direct && !cfg!(windows) { return Err("direct benchmark requires Windows".into()); }
     if direct && !args.iter().any(|a| a == "--attach") { return Err("direct benchmark requires --attach".into()); }
     let specs = arg(args, "--devices").unwrap_or("2x2");
-    if direct && specs != "2x2#A,2x2#B,2x2#C" { return Err("direct benchmark requires 2x2#A,2x2#B,2x2#C".into()); }
+    const THREE: &str = "2x2#A,2x2#B,2x2#C";
+    const EIGHT: &str = "2x2#A,2x2#B,2x2#C,2x2#D,2x2#E,2x2#F,2x2#G,2x2#H";
+    if direct && specs != (if stress { EIGHT } else { THREE }) {
+        return Err("unexpected direct benchmark device list".into());
+    }
     let seconds: u64 = arg(args, "--seconds").unwrap_or("60").parse().map_err(|_| "--seconds")?;
     let port: u16 = arg(args, "--port").unwrap_or("0").parse().map_err(|_| "--port")?;
     let stop_file = arg(args, "--stop-file").map(std::path::PathBuf::from);
@@ -143,7 +174,9 @@ fn serve(args: &[String]) -> Result<(), String> {
             stats: Default::default(),
             fifo: Mutex::new(VecDeque::with_capacity(1920)),
             direct_only: direct,
-            amplitude: [0.25f32, 0.45, 0.65][index % 3],
+            stress,
+            tone_hz: 300.0 + 70.0 * index as f64,
+            amplitude: if stress { 0.18 + 0.075 * index as f32 } else { [0.25f32, 0.45, 0.65][index % 3] },
             marker: Mutex::new(DirectMarker::default()),
         });
         let device = Arc::new(Uac2Device::new(config, probe.clone())?);
@@ -169,11 +202,12 @@ fn serve(args: &[String]) -> Result<(), String> {
         {
             // Each worker initializes COM on its own thread; all workers and the
             // USB/IP callback still share the same Instant clock.
-            let run = |phase: &'static str, selected: &[&str]| {
+            let run = |phase: &'static str, selected: &[&str], goal: u32| {
+                println!("PHASE_START phase={phase} active_devices={} marker_goal={goal}", selected.len());
                 let workers: Vec<_> = selected.iter().map(|spec| {
                     let name = format!("Probe {spec}");
                     let probe = devices.get(*spec).unwrap().1.clone();
-                    std::thread::spawn(move || wasapi::direct_latency(&name, &probe, phase))
+                    std::thread::spawn(move || wasapi::direct_latency(&name, &probe, phase, goal))
                 }).collect();
                 let mut failed = vec![];
                 for worker in workers {
@@ -183,10 +217,16 @@ fn serve(args: &[String]) -> Result<(), String> {
                         Err(_) => failed.push("direct benchmark worker panicked".into()),
                     }
                 }
+                println!("PHASE_END phase={phase} failures={}",failed.len());
                 failed
             };
-            direct_failures.extend(run("single", &["2x2#A"]));
-            direct_failures.extend(run("concurrent", &["2x2#A","2x2#B","2x2#C"]));
+            let all: Vec<&str> = specs.split(',').collect();
+            direct_failures.extend(run("single", &all[..1], 20));
+            direct_failures.extend(run("concurrent", &all[..3], 20));
+            if stress {
+                direct_failures.extend(run("eight", &all, 20));
+                direct_failures.extend(run("endurance", &all, 120));
+            }
         }
     } else {
         let started = Instant::now();
@@ -489,7 +529,7 @@ mod wasapi {
 
     // Same-process playback callback benchmark. No IAudioCaptureClient is
     // created here. This measures ingress only, not the physical output path.
-    pub(super) fn direct_latency(name: &str, probe: &super::Probe, phase: &str) -> Result<(), String> {
+    pub(super) fn direct_latency(name: &str, probe: &super::Probe, phase: &str, goal: u32) -> Result<(), String> {
         let mut found = None;
         for _ in 0..60 {
             if let Ok((_, device)) = endpoint(eRender,name) { found=Some(device); break; }
@@ -506,11 +546,15 @@ mod wasapi {
         unsafe {rc.Start()}.map_err(at("render start"))?;
         let start=Instant::now();
         let mut due=Duration::from_secs(2);
+        let interval=Duration::from_millis(if phase=="endurance" {1000} else {800});
+        let limit=Duration::from_secs(if phase=="endurance" {150} else {35});
+        let mut tone_frame=0u64;
         let mut measurements=Vec::new();
         let (mut count_sent,mut missing)=(0u32,0u32);
         loop {
             let pending = {
                 let mut state=probe.marker.lock().unwrap();
+                if probe.stress && start.elapsed()>=Duration::from_secs(2) { state.monitoring=true; }
                 if let Some(delay)=state.arrived.take() {
                     measurements.push(delay.as_secs_f64()*1000.0);
                     state.submitted=None;
@@ -520,34 +564,52 @@ mod wasapi {
                 }
                 state.submitted.is_some()
             };
-            if start.elapsed()>=Duration::from_secs(35) || (count_sent>=20 && !pending) {break;}
+            if start.elapsed()>=limit || (count_sent>=goal && !pending) {break;}
             let padding=unsafe {rc.GetCurrentPadding()}.map_err(at("padding"))?;
             let frames=capacity.saturating_sub(padding).min(480u32.saturating_sub(padding));
             if frames>0 {
-                let marker=count_sent<20 && !pending && start.elapsed()>=due && frames>=48;
+                let marker=count_sent<goal && !pending && start.elapsed()>=due && frames>=48;
                 let data=unsafe {render.GetBuffer(frames)}.map_err(at("render buffer"))?;
                 let values=unsafe {std::slice::from_raw_parts_mut(data as *mut f32,frames as usize*2)};
-                values.fill(0.0);
+                if probe.stress {
+                    for stereo in values.chunks_exact_mut(2) {
+                        let value=(tone_frame as f64 * probe.tone_hz * std::f64::consts::TAU / 48000.0).sin() as f32 * 0.055;
+                        stereo[0]=value; stereo[1]=value;
+                        tone_frame+=1;
+                    }
+                } else { values.fill(0.0); }
                 if marker {
                     for stereo in values.chunks_exact_mut(2).take(48) {
                         stereo[0]=probe.amplitude; stereo[1]=-probe.amplitude;
                     }
                     probe.marker.lock().unwrap().submitted=Some(Instant::now());
                     count_sent+=1;
-                    due=start.elapsed()+Duration::from_millis(800);
+                    due=start.elapsed()+interval;
                 }
                 unsafe {render.ReleaseBuffer(frames,0)}.map_err(at("render release"))?;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        let (wrong,monitored,silent,max_silent,active_gaps)={
+            let mut state=probe.marker.lock().unwrap();
+            state.monitoring=false;
+            (state.wrong_frames,state.monitored_frames,state.near_silent_frames,state.max_silent_run,state.active_gaps)
+        };
         unsafe {rc.Stop()}.map_err(at("render stop"))?;
-        let wrong=probe.marker.lock().unwrap().wrong_frames;
+        if probe.stress {
+            println!("CONTINUITY phase={phase} endpoint={name} monitored_frames={monitored} monitored_seconds={:.3} near_silent_frames={silent} max_near_silence_ms={:.3} active_frame_gaps={active_gaps}",monitored as f64/48000.0,max_silent as f64/48.0);
+        }
         let gaps=probe.stats.playback_gaps.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(gaps_before);
         measurements.sort_by(|a,b|a.total_cmp(b));
         let p=|q:f64| if measurements.is_empty(){f64::NAN}else{measurements[((measurements.len()-1) as f64*q).ceil() as usize]};
         println!("DIRECT_RESULT phase={phase} endpoint={name} sent={count_sent} received={} missing={missing} wrong_marker_frames={wrong} playback_discontinuities={gaps} min_ms={:.3} median_ms={:.3} p95_ms={:.3} max_ms={:.3}",measurements.len(),p(0.0),p(0.5),p(0.95),p(1.0));
-        if count_sent!=20 || measurements.len()!=20 || missing!=0 || wrong!=0 {
+        if count_sent!=goal || measurements.len()!=goal as usize || missing!=0 || wrong!=0 {
             return Err(format!("{name}: direct marker integrity failed"));
+        }
+        // Keep continuity thresholds separate from marker correctness. A failed
+        // continuity criterion still prints all measurements for diagnosis.
+        if probe.stress && (monitored < (if phase=="endurance" {110} else {14}) * 48000 || max_silent > 240 || active_gaps != 0) {
+            return Err(format!("{name}: continuity criterion failed (coverage, >5 ms near-silence, or frame gap)"));
         }
         Ok(())
     }

@@ -40,57 +40,57 @@ jobs:
               Set-ItemProperty -Path $path -Name Value -Value Allow
             }
           }
-      - name: Reference loopback on one and three cables
+      - name: Direct audio scaling and endurance with resource sampling
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $probe = (Resolve-Path upstream/target/release/examples/nmx_latency.exe).Path
           New-Item results -ItemType Directory -Force | Out-Null
-          $server = Start-Process -FilePath $probe -ArgumentList 'serve','--devices','2x2#A,2x2#B,2x2#C','--attach','--seconds','360','--stop-file','stop.txt' -RedirectStandardOutput results/server.log -RedirectStandardError results/server.err -PassThru
+          $devices = '2x2#A,2x2#B,2x2#C,2x2#D,2x2#E,2x2#F,2x2#G,2x2#H'
+          $cores = [Environment]::ProcessorCount
+          Write-Host "Runner logical processors: $cores"
+          $direct = Start-Process -FilePath $probe -ArgumentList @('serve','--devices',$devices,'--attach','--stress-benchmark') -RedirectStandardOutput results/stress.txt -RedirectStandardError results/stress.err -PassThru
+          $clock = [Diagnostics.Stopwatch]::StartNew()
+          $previous = $null
+          $rows = [Collections.Generic.List[object]]::new()
           try {
-            $ready = $false
-            for ($i=0; $i -lt 60; $i++) {
-              if ($server.HasExited) { throw 'server exited' }
-              $listing = & $probe list | Out-String
-              if (($listing -match 'Probe 2x2#A') -and ($listing -match 'Probe 2x2#B') -and ($listing -match 'Probe 2x2#C') -and (Select-String results/server.log -Pattern '^ready' -Quiet)) { $ready=$true; break }
-              Start-Sleep 1
-            }
-            if (!$ready) { throw 'endpoints missing' }
-            $listing | Set-Content results/endpoints.txt
-            $failedProfiles = @()
-            foreach ($profile in @('baseline')) {
-              Write-Host "=== PROFILE $profile ==="
-              $single = Start-Process -FilePath $probe -ArgumentList @('latency','--endpoint','"Probe 2x2#A"','--amplitude','0.25','--profile',$profile) -RedirectStandardOutput "results/$profile-single.txt" -RedirectStandardError "results/$profile-single.err" -PassThru
-              if (!$single.WaitForExit(45000)) { Stop-Process -Id $single.Id -Force; $failedProfiles += "$profile single timeout" }
-              elseif ($single.ExitCode) { $failedProfiles += "$profile single failed" }
-              $jobs = @()
-              foreach ($test in @(@{id='A';amp='0.25'},@{id='B';amp='0.45'},@{id='C';amp='0.65'})) {
-                $jobs += Start-Process -FilePath $probe -ArgumentList @('latency','--endpoint',('"Probe 2x2#'+$test.id+'"'),'--amplitude',$test.amp,'--profile',$profile) -RedirectStandardOutput "results/$profile-$($test.id).txt" -RedirectStandardError "results/$profile-$($test.id).err" -PassThru
+            while (!$direct.HasExited -and $clock.Elapsed.TotalSeconds -lt 420) {
+              $proc = Get-Process -Id $direct.Id -ErrorAction SilentlyContinue
+              if (!$proc) { break }
+              $phaseLine = Get-Content results/stress.txt -ErrorAction SilentlyContinue | Where-Object { $_ -match '^PHASE_(START|END) ' } | Select-Object -Last 1
+              $phase = 'setup'
+              if ($phaseLine -match '^PHASE_START phase=([^ ]+)') { $phase = $Matches[1] }
+              elseif ($phaseLine -match '^PHASE_END ') { $phase = 'transition' }
+              $now = $clock.Elapsed.TotalSeconds
+              $cpu = $proc.TotalProcessorTime.TotalSeconds
+              $oneCore = $null
+              if ($null -ne $previous -and $previous.phase -eq $phase -and $now -gt $previous.seconds) {
+                $oneCore = 100.0 * ($cpu - $previous.cpu) / ($now - $previous.seconds)
               }
-              foreach ($job in $jobs) {
-                if (!$job.WaitForExit(45000)) { Stop-Process -Id $job.Id -Force; $failedProfiles += "$profile concurrent timeout" }
-                elseif ($job.ExitCode) { $failedProfiles += "$profile concurrent failed: $($job.Id)" }
-              }
+              $machine = if ($null -ne $oneCore) { [Math]::Round($oneCore / $cores, 3) } else { $null }
+              $rows.Add([pscustomobject]@{
+                phase = $phase; seconds = [Math]::Round($now,3); cpu_seconds = $cpu
+                cpu_one_core_percent = if ($null -ne $oneCore) { [Math]::Round($oneCore,3) } else { $null }
+                cpu_machine_percent = $machine
+                working_set_mib = [Math]::Round($proc.WorkingSet64 / 1MB, 2)
+                private_mib = [Math]::Round($proc.PrivateMemorySize64 / 1MB, 2)
+              })
+              $previous = @{phase=$phase; seconds=$now; cpu=$cpu}
+              Start-Sleep -Seconds 1
+              $direct.Refresh()
             }
-            if ($failedProfiles.Count) { throw ($failedProfiles -join '; ') }
+            if (!$direct.HasExited) { Stop-Process -Id $direct.Id -Force; throw 'stress benchmark timeout' }
+            $direct.WaitForExit()
+            if ($direct.ExitCode) { throw "stress benchmark failed: $($direct.ExitCode)" }
           } finally {
-            New-Item stop.txt -ItemType File -Force | Out-Null
-            if (!$server.WaitForExit(30000)) { Stop-Process -Id $server.Id -Force }
-            Get-ChildItem results -File | ForEach-Object { Write-Host $_.Name; Get-Content $_ }
-          }
-      - name: Measure direct USB playback callback without recording client
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $probe = (Resolve-Path upstream/target/release/examples/nmx_latency.exe).Path
-          New-Item results -ItemType Directory -Force | Out-Null
-          $direct = Start-Process -FilePath $probe -ArgumentList @('serve','--devices','2x2#A,2x2#B,2x2#C','--attach','--direct-benchmark') -RedirectStandardOutput results/direct.txt -RedirectStandardError results/direct.err -PassThru
-          try {
-            if (!$direct.WaitForExit(180000)) { Stop-Process -Id $direct.Id -Force; throw 'direct benchmark timeout' }
-            if ($direct.ExitCode) { throw "direct benchmark failed: $($direct.ExitCode)" }
-          } finally {
-            Get-Content results/direct.txt
-            Get-Content results/direct.err
+            $rows | Export-Csv results/resources.csv -NoTypeInformation
+            foreach ($group in ($rows | Where-Object { $null -ne $_.cpu_machine_percent } | Group-Object phase)) {
+              $cpuStats = $group.Group | Measure-Object cpu_machine_percent -Average -Maximum
+              $memStats = $group.Group | Measure-Object working_set_mib -Maximum
+              Write-Host ("RESOURCES phase={0} samples={1} mean_machine_cpu_percent={2:F3} max_sample_machine_cpu_percent={3:F3} max_sample_working_set_mib={4:F2}" -f $group.Name,$group.Count,$cpuStats.Average,$cpuStats.Maximum,$memStats.Maximum)
+            }
+            Get-Content results/stress.txt
+            Get-Content results/stress.err
           }
       - uses: actions/upload-artifact@v4
         if: always()
