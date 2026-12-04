@@ -1,0 +1,146 @@
+name: VB-CABLE vs USB audio comparison
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned upstream and build benchmark
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git clone https://github.com/network-audio/usbip-audio.git upstream
+          if ($LASTEXITCODE) { throw 'clone failed' }
+          git -C upstream checkout --detach 58032ab0664ffec1d0c178f40a3a69359c21f597
+          if ($LASTEXITCODE) { throw 'checkout failed' }
+          Copy-Item lab/usbip-latency/nmx_latency.rs upstream/examples/nmx_latency.rs
+          Push-Location upstream
+          cargo build --release --example nmx_latency
+          if ($LASTEXITCODE) { throw 'build failed' }
+          Pop-Location
+      - name: Install pinned USB/IP driver on disposable runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = 'USBip-0.9.8.1-x64.exe'
+          Invoke-WebRequest -Uri "https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/$installer" -OutFile $installer
+          if ((Get-FileHash -Algorithm SHA256 $installer).Hash.ToLowerInvariant() -ne '38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a') { throw 'checksum mismatch' }
+          $sig = Get-AuthenticodeSignature $installer
+          Write-Host "Installer Authenticode: $($sig.Status)"
+          if ($sig.Status -ne 'Valid') { throw 'installer signature invalid' }
+          $setup = Start-Process -FilePath ".\$installer" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/COMPONENTS=main,client' -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "setup returned $($setup.ExitCode)" }
+          foreach ($root in 'HKLM:', 'HKCU:') {
+            foreach ($key in 'microphone','microphone\NonPackaged') {
+              $path = "$root\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\$key"
+              New-Item -Path $path -Force | Out-Null
+              Set-ItemProperty -Path $path -Name Value -Value Allow
+            }
+          }
+      - name: Install original VB-CABLE package for isolated evaluation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item results -ItemType Directory -Force | Out-Null
+          $zip = 'VBCABLE_Driver_Pack46.zip'
+          Invoke-WebRequest -Uri 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip' -OutFile $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "VB package SHA256: $hash"
+          if ($hash -ne 'bc44e8974191a5a2427d6c979e2dab08dbb09925f3f435dfa2f0ba3e45b6eb90') { throw 'VB package differs from reviewed archive; refusing installation' }
+          Expand-Archive $zip -DestinationPath vb-original
+          $setup = (Resolve-Path vb-original/VBCABLE_Setup_x64.exe).Path
+          $sig = Get-AuthenticodeSignature $setup
+          $cat = Get-AuthenticodeSignature (Resolve-Path vb-original/vbaudio_cable64_win10.cat).Path
+          Write-Host "VB setup signature: $($sig.Status); $($sig.SignerCertificate.Subject)"
+          Write-Host "VB driver catalog signature: $($cat.Status); $($cat.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid' -or $cat.Status -ne 'Valid') { throw 'VB signature validation failed' }
+          $p = Start-Process -FilePath $setup -WorkingDirectory (Split-Path $setup) -ArgumentList '-i','-h' -PassThru
+          if (!$p.WaitForExit(90000)) { Stop-Process -Id $p.Id -Force; throw 'VB silent setup timed out' }
+          Write-Host "VB installer exit: $($p.ExitCode)"
+          if ($p.ExitCode -notin @(0,3010)) { throw "VB installer failed: $($p.ExitCode)" }
+          $probe = (Resolve-Path upstream/target/release/examples/nmx_latency.exe).Path
+          $ready = $false
+          for ($i=0; $i -lt 45; $i++) {
+            $listing = & $probe list | Out-String
+            if ($listing -match 'render: CABLE Input \(VB-Audio Virtual Cable\)' -and $listing -match 'capture: CABLE Output \(VB-Audio Virtual Cable\)') { $ready=$true; break }
+            Start-Sleep 1
+          }
+          $listing | Set-Content results/vb-endpoints.txt
+          Get-Content results/vb-endpoints.txt
+          if (!$ready) { throw 'VB endpoints absent; vendor-required reboot may be necessary. Hosted runner cannot reliably resume after reboot.' }
+          Write-Host 'VB endpoints available; results provisional because vendor requires reboot after installation.'
+      - name: Measure both complete loopbacks and USB direct ingress
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $probe = (Resolve-Path upstream/target/release/examples/nmx_latency.exe).Path
+          $cores = [Environment]::ProcessorCount
+          $failed = [Collections.Generic.List[string]]::new()
+          function Measure-Probe($name, $arguments, $server) {
+            $p = Start-Process -FilePath $probe -ArgumentList $arguments -RedirectStandardOutput "results/$name.txt" -RedirectStandardError "results/$name.err" -PassThru
+            $rows = [Collections.Generic.List[object]]::new()
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $lastT = $null
+            $lastCpu = $null
+            try {
+              while (!$p.HasExited -and $clock.Elapsed.TotalSeconds -lt 230) {
+                $client = Get-Process -Id $p.Id -ErrorAction SilentlyContinue
+                if (!$client) { break }
+                $processes = @($client)
+                if ($server) {
+                  $srv = Get-Process -Id $server.Id -ErrorAction SilentlyContinue
+                  if (!$srv) { throw 'USB server exited unexpectedly' }
+                  $processes += $srv
+                }
+                $cpu = ($processes | ForEach-Object {$_.TotalProcessorTime.TotalSeconds} | Measure-Object -Sum).Sum
+                $ram = ($processes | Measure-Object WorkingSet64 -Sum).Sum / 1MB
+                $now = $clock.Elapsed.TotalSeconds
+                $pct = if ($null -ne $lastT -and $now -gt $lastT) {100 * ($cpu-$lastCpu)/($now-$lastT)/$cores} else {$null}
+                $rows.Add([pscustomobject]@{seconds=$now;machine_cpu_percent=$pct;combined_working_set_mib=$ram})
+                $lastT=$now; $lastCpu=$cpu
+                Start-Sleep 1
+                $p.Refresh()
+              }
+              if (!$p.HasExited) { Stop-Process -Id $p.Id -Force; $failed.Add("$name timed out") }
+              else { $p.WaitForExit(); if ($p.ExitCode) {$failed.Add("$name exit $($p.ExitCode)")} }
+            } finally {
+              if (!$p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+              $rows | Export-Csv "results/$name-resources.csv" -NoTypeInformation
+              $c = $rows | Where-Object {$null -ne $_.machine_cpu_percent} | Measure-Object machine_cpu_percent -Average -Maximum
+              $m = $rows | Measure-Object combined_working_set_mib -Maximum
+              Write-Host "RESOURCE $name mean_cpu=$($c.Average) peak_cpu=$($c.Maximum) peak_combined_working_set_mib=$($m.Maximum) logical_cores=$cores"
+              Get-Content "results/$name.txt"
+              Get-Content "results/$name.err"
+            }
+          }
+          Measure-Probe 'vb-loopback' @('compare-loopback','--render','"CABLE Input (VB-Audio Virtual Cable)"','--capture','"CABLE Output (VB-Audio Virtual Cable)"') $null
+          $server = Start-Process -FilePath $probe -ArgumentList @('serve','--devices','2x2#A','--attach','--seconds','300','--stop-file','stop-comparison.txt') -RedirectStandardOutput results/usb-server.txt -RedirectStandardError results/usb-server.err -PassThru
+          try {
+            $ready=$false
+            for ($i=0;$i -lt 60;$i++) {
+              if ($server.HasExited) {throw 'USB server exited'}
+              $listing = & $probe list | Out-String
+              if ($listing -match 'render: .*Probe 2x2#A' -and $listing -match 'capture: .*Probe 2x2#A' -and (Select-String results/usb-server.txt -Pattern '^ready' -Quiet)) {$ready=$true;break}
+              Start-Sleep 1
+            }
+            $listing | Set-Content results/usb-endpoints.txt
+            if (!$ready) {throw 'USB comparison endpoint missing'}
+            Measure-Probe 'usb-loopback' @('compare-loopback','--render','"Probe 2x2#A"','--capture','"Probe 2x2#A"') $server
+          } finally {
+            New-Item stop-comparison.txt -ItemType File -Force | Out-Null
+            if (!$server.WaitForExit(30000)) {Stop-Process -Id $server.Id -Force}
+            Get-Content results/usb-server.txt
+            Get-Content results/usb-server.err
+          }
+          Measure-Probe 'usb-direct' @('serve','--devices','2x2#A','--attach','--compare-direct') $null
+          if ($failed.Count) {throw ($failed -join '; ')}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vb-usb-comparison-results
+          path: results/
+          retention-days: 7

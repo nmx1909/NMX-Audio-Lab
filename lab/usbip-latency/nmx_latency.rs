@@ -128,14 +128,15 @@ fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 fn serve(args: &[String]) -> Result<(), String> {
-    let stress = args.iter().any(|a| a == "--stress-benchmark");
+    let compare_direct = args.iter().any(|a| a == "--compare-direct");
+    let stress = compare_direct || args.iter().any(|a| a == "--stress-benchmark");
     let direct = stress || args.iter().any(|a| a == "--direct-benchmark");
     if direct && !cfg!(windows) { return Err("direct benchmark requires Windows".into()); }
     if direct && !args.iter().any(|a| a == "--attach") { return Err("direct benchmark requires --attach".into()); }
     let specs = arg(args, "--devices").unwrap_or("2x2");
     const THREE: &str = "2x2#A,2x2#B,2x2#C";
     const EIGHT: &str = "2x2#A,2x2#B,2x2#C,2x2#D,2x2#E,2x2#F,2x2#G,2x2#H";
-    if direct && specs != (if stress { EIGHT } else { THREE }) {
+    if direct && specs != (if compare_direct { "2x2#A" } else if stress { EIGHT } else { THREE }) {
         return Err("unexpected direct benchmark device list".into());
     }
     let seconds: u64 = arg(args, "--seconds").unwrap_or("60").parse().map_err(|_| "--seconds")?;
@@ -223,7 +224,11 @@ fn serve(args: &[String]) -> Result<(), String> {
                 failed
             };
             let all: Vec<&str> = specs.split(',').collect();
-            if stress {
+            if compare_direct {
+                for mode in ["event10","event20"] {
+                    direct_failures.extend(run("comparison", &all[..1], 60, mode));
+                }
+            } else if stress {
                 // All profiles run on the same runner, using the same devices.
                 // Keep the original strict continuity check for every phase.
                 for mode in ["polling", "event10", "event20"] {
@@ -290,6 +295,8 @@ fn main() {
         Some("serve") => serve(&args),
         #[cfg(windows)]
         Some("list") => wasapi::list(),
+        #[cfg(windows)]
+        Some("compare-loopback") => wasapi::compare_loopback(arg(&args,"--render").unwrap_or_default(),arg(&args,"--capture").unwrap_or_default()),
         #[cfg(windows)]
         Some("latency") => wasapi::latency(arg(&args, "--endpoint").unwrap_or_default(), arg(&args,"--amplitude").unwrap_or("0.4").parse().unwrap_or(0.0), arg(&args,"--profile").unwrap_or("baseline")),
         #[cfg(windows)]
@@ -585,6 +592,119 @@ mod wasapi {
         Ok(())
     }
 
+    // Identical shared WASAPI format and polling client for both full loopbacks.
+    // Request explicit stereo float 48 kHz; the Windows engine may convert
+    // from a device's default format. Report that format separately with list.
+    fn comparison_stream(device: &IMMDevice) -> Result<IAudioClient,String> {
+        let client: IAudioClient=unsafe {device.Activate(CLSCTX_ALL,None)}.map_err(at("compare Activate"))?;
+        let format=WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {wFormatTag:0xfffe,nChannels:2,nSamplesPerSec:48000,nAvgBytesPerSec:384000,nBlockAlign:8,wBitsPerSample:32,cbSize:22},
+            Samples:WAVEFORMATEXTENSIBLE_0{wValidBitsPerSample:32},dwChannelMask:3,SubFormat:FLOAT,
+        };
+        let ptr=&format as *const WAVEFORMATEXTENSIBLE as *const WAVEFORMATEX;
+        // AUTOCONVERTPCM | SRC_DEFAULT_QUALITY, shared mode only.
+        unsafe {client.Initialize(AUDCLNT_SHAREMODE_SHARED,0x8800_0000,1_000_000,0,ptr,None)}
+            .map_err(at("comparison Initialize 48k stereo float"))?;
+        Ok(client)
+    }
+
+    pub fn compare_loopback(render_name:&str,capture_name:&str)->Result<(),String> {
+        let (_,out)=endpoint(eRender,render_name)?;
+        let (_,input)=endpoint(eCapture,capture_name)?;
+        let rc=comparison_stream(&out)?;
+        let cc=comparison_stream(&input)?;
+        let render:IAudioRenderClient=unsafe {rc.GetService()}.map_err(at("render service"))?;
+        let capture:IAudioCaptureClient=unsafe {cc.GetService()}.map_err(at("capture service"))?;
+        let cap=unsafe {rc.GetBufferSize()}.map_err(at("render capacity"))?;
+        let target=480u32;
+        if cap<target{return Err("comparison render capacity too small".into());}
+        let mut frame=0u64;
+        let amplitude=0.18f32;
+        // Same prime for both loopback providers.
+        let ptr=unsafe {render.GetBuffer(target)}.map_err(at("prime"))?;
+        let values=unsafe {std::slice::from_raw_parts_mut(ptr as *mut f32,target as usize*2)};
+        for stereo in values.chunks_exact_mut(2){
+            let v=(frame as f64*300.0*std::f64::consts::TAU/48000.0).sin() as f32*0.055;
+            stereo[0]=v;stereo[1]=v;frame+=1;
+        }
+        unsafe {render.ReleaseBuffer(target,0)}.map_err(at("prime release"))?;
+        unsafe {cc.Start()}.map_err(at("capture start"))?;
+        unsafe {rc.Start()}.map_err(at("render start"))?;
+        let start=Instant::now();
+        let mut due=Duration::from_secs(2);
+        let mut sent:Option<Instant>=None;
+        let mut measures=Vec::new();
+        let (mut count_sent,mut missing,mut wrong,mut flags_count)=(0u64,0u64,0u64,0u64);
+        let (mut monitored,mut silent_run,mut max_silent)=(0u64,0u64,0u64);
+        let mut previous_marker=false;
+        while start.elapsed()<Duration::from_secs(85) && (count_sent<60 || sent.is_some()) {
+            loop {
+                let mut data=std::ptr::null_mut();
+                let (mut count,mut flags)=(0u32,0u32);
+                unsafe {capture.GetBuffer(&mut data,&mut count,&mut flags,None,None)}.map_err(at("capture buffer"))?;
+                if count==0 {break;}
+                let read_time=Instant::now();
+                let active=start.elapsed()>=Duration::from_secs(2);
+                if active && flags&1!=0 {flags_count+=1;}
+                if flags&2!=0 || data.is_null(){
+                    previous_marker=false;
+                    if active {monitored+=count as u64;silent_run+=count as u64;max_silent=max_silent.max(silent_run);}
+                }else{
+                    let values=unsafe {std::slice::from_raw_parts(data as *const f32,count as usize*2)};
+                    for pair in values.chunks_exact(2){
+                        let (l,r)=(pair[0],pair[1]);
+                        let marker=(l-amplitude).abs()<0.03 && (r+amplitude).abs()<0.03;
+                        if marker && !previous_marker {
+                            if let Some(t)=sent {
+                                if let Some(delay)=read_time.checked_duration_since(t){
+                                    // A marker may occupy more than one capture packet.
+                                    // Only the leading edge matches one pending submission.
+                                    measures.push(delay.as_secs_f64()*1000.0);sent=None;
+                                }
+                            }
+                        }
+                        previous_marker=marker;
+                        if active {
+                            if l>0.10 && r< -0.10 && !marker {wrong+=1;}
+                            monitored+=1;
+                            if l.abs()<0.002 && r.abs()<0.002 {silent_run+=1;max_silent=max_silent.max(silent_run);}
+                            else {silent_run=0;}
+                        }
+                    }
+                }
+                unsafe {capture.ReleaseBuffer(count)}.map_err(at("capture release"))?;
+            }
+            if sent.is_some_and(|t|t.elapsed()>Duration::from_millis(650)){sent=None;missing+=1;}
+            let padding=unsafe {rc.GetCurrentPadding()}.map_err(at("padding"))?;
+            let frames=cap.saturating_sub(padding).min(target.saturating_sub(padding));
+            if frames>0 {
+                let marker=count_sent<60 && sent.is_none() && start.elapsed()>=due && frames>=48;
+                let ptr=unsafe {render.GetBuffer(frames)}.map_err(at("render buffer"))?;
+                let values=unsafe {std::slice::from_raw_parts_mut(ptr as *mut f32,frames as usize*2)};
+                for stereo in values.chunks_exact_mut(2){
+                    let v=(frame as f64*300.0*std::f64::consts::TAU/48000.0).sin() as f32*0.055;
+                    stereo[0]=v;stereo[1]=v;frame+=1;
+                }
+                if marker {
+                    for stereo in values.chunks_exact_mut(2).take(48){stereo[0]=amplitude;stereo[1]=-amplitude;}
+                    sent=Some(Instant::now());count_sent+=1;due=start.elapsed()+Duration::from_millis(800);
+                }
+                unsafe {render.ReleaseBuffer(frames,0)}.map_err(at("render release"))?;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        unsafe {rc.Stop()}.map_err(at("render stop"))?;
+        unsafe {cc.Stop()}.map_err(at("capture stop"))?;
+        if sent.is_some(){missing+=1;}
+        measures.sort_by(|a,b|a.total_cmp(b));
+        let p=|q:f64| if measures.is_empty(){f64::NAN}else{measures[((measures.len()-1) as f64*q).ceil() as usize]};
+        println!("COMPARE_RESULT render={render_name:?} capture={capture_name:?} sent={count_sent} received={} missing={missing} wrong_marker_frames={wrong} capture_discontinuities={flags_count} monitored_seconds={:.3} max_near_silence_ms={:.3} min_ms={:.3} median_ms={:.3} p95_ms={:.3} max_ms={:.3}",measures.len(),monitored as f64/48000.0,max_silent as f64/48.0,p(0.0),p(0.5),p(0.95),p(1.0));
+        if count_sent!=60 || measures.len()!=60 || missing!=0 || wrong!=0 || flags_count!=0 || monitored<45*48000 || max_silent>240 {
+            return Err("loopback comparison integrity or continuity failed".into());
+        }
+        Ok(())
+    }
+
     // Same-process playback callback benchmark. No IAudioCaptureClient is
     // created here. This measures ingress only, not the physical output path.
     pub(super) fn direct_latency(name: &str, probe: &super::Probe, phase: &str, goal: u32, mode: &str) -> Result<(), String> {
@@ -634,7 +754,7 @@ mod wasapi {
         let start=Instant::now();
         let mut due=Duration::from_secs(2);
         let interval=Duration::from_millis(if endurance {1000} else {800});
-        let limit=Duration::from_secs(if endurance {150} else {35});
+        let limit=Duration::from_secs(if endurance {150} else if goal>20 {85} else {35});
         let mut event_timeouts=0u64;
         let mut max_wake_gap=Duration::ZERO;
         let mut last_wake=Instant::now();
@@ -709,7 +829,7 @@ mod wasapi {
         }
         // Keep continuity thresholds separate from marker correctness. A failed
         // continuity criterion still prints all measurements for diagnosis.
-        if probe.stress && (monitored < (if endurance {110} else {14}) * 48000 || max_silent > 240 || active_gaps != 0) {
+        if probe.stress && (monitored < (if endurance {110} else if goal>20 {45} else {14}) * 48000 || max_silent > 240 || active_gaps != 0) {
             return Err(format!("{name}: continuity criterion failed (coverage, >5 ms near-silence, or frame gap)"));
         }
         if event_timeouts!=0 {return Err(format!("{name}: {event_timeouts} audio event timeouts"));}
