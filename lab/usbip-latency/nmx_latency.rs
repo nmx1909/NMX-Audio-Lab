@@ -296,7 +296,7 @@ fn main() {
         #[cfg(windows)]
         Some("list") => wasapi::list(),
         #[cfg(windows)]
-        Some("compare-loopback") => wasapi::compare_loopback(arg(&args,"--render").unwrap_or_default(),arg(&args,"--capture").unwrap_or_default()),
+        Some("compare-loopback") => wasapi::compare_loopback(arg(&args,"--render").unwrap_or_default(),arg(&args,"--capture").unwrap_or_default(),arg(&args,"--profile").unwrap_or("polling")),
         #[cfg(windows)]
         Some("latency") => wasapi::latency(arg(&args, "--endpoint").unwrap_or_default(), arg(&args,"--amplitude").unwrap_or("0.4").parse().unwrap_or(0.0), arg(&args,"--profile").unwrap_or("baseline")),
         #[cfg(windows)]
@@ -331,6 +331,7 @@ mod wasapi {
     unsafe extern "system" {
         fn CreateEventW(attributes: *const c_void, manual_reset: i32, initial_state: i32, name: *const u16) -> RawHandle;
         fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
+        fn WaitForMultipleObjects(count: u32, handles: *const RawHandle, wait_all: i32, milliseconds: u32) -> u32;
         fn CloseHandle(handle: RawHandle) -> i32;
     }
     #[link(name = "avrt")]
@@ -595,28 +596,67 @@ mod wasapi {
     // Identical shared WASAPI format and polling client for both full loopbacks.
     // Request explicit stereo float 48 kHz; the Windows engine may convert
     // from a device's default format. Report that format separately with list.
-    fn comparison_stream(device: &IMMDevice) -> Result<IAudioClient,String> {
+    fn comparison_stream(device: &IMMDevice, event: Option<&RenderEvent>, direction:&str) -> Result<IAudioClient,String> {
         let client: IAudioClient=unsafe {device.Activate(CLSCTX_ALL,None)}.map_err(at("compare Activate"))?;
         let format=WAVEFORMATEXTENSIBLE {
             Format: WAVEFORMATEX {wFormatTag:0xfffe,nChannels:2,nSamplesPerSec:48000,nAvgBytesPerSec:384000,nBlockAlign:8,wBitsPerSample:32,cbSize:22},
             Samples:WAVEFORMATEXTENSIBLE_0{wValidBitsPerSample:32},dwChannelMask:3,SubFormat:FLOAT,
         };
         let ptr=&format as *const WAVEFORMATEXTENSIBLE as *const WAVEFORMATEX;
-        // AUTOCONVERTPCM | SRC_DEFAULT_QUALITY, shared mode only.
-        unsafe {client.Initialize(AUDCLNT_SHAREMODE_SHARED,0x8800_0000,1_000_000,0,ptr,None)}
-            .map_err(at("comparison Initialize 48k stereo float"))?;
+        if let Some(ev)=event {
+            // Require exactly the same 10 ms shared engine period on both
+            // providers, rather than silently accepting a different period.
+            let mix=unsafe {client.GetMixFormat()}.map_err(at("comparison mix format"))?;
+            let result=(|| {
+                let m=unsafe {mix.read_unaligned()};
+                let (tag,bits,channels,rate)=(m.wFormatTag,m.wBitsPerSample,m.nChannels,m.nSamplesPerSec);
+                let float=tag==3 || (tag==0xfffe && unsafe {
+                    std::ptr::addr_of!((*(mix as *const WAVEFORMATEXTENSIBLE)).SubFormat).read_unaligned()==FLOAT
+                });
+                if !float || bits!=32 || channels!=2 || rate!=48000 {
+                    return Err("event comparison requires native 48 kHz stereo float mix format".to_owned());
+                }
+                let c3:IAudioClient3=client.cast().map_err(at("comparison IAudioClient3"))?;
+                let (mut default,mut fundamental,mut minimum,mut maximum)=(0u32,0u32,0u32,0u32);
+                unsafe {c3.GetSharedModeEnginePeriod(mix,&mut default,&mut fundamental,&mut minimum,&mut maximum)}
+                    .map_err(at("comparison GetSharedModeEnginePeriod"))?;
+                println!("FAIR_PERIOD direction={direction} default={default} fundamental={fundamental} min={minimum} max={maximum} requested=480");
+                if fundamental==0 || minimum>480 || maximum<480 || 480%fundamental!=0 {
+                    return Err("common 480-frame engine period unsupported".to_owned());
+                }
+                unsafe {c3.InitializeSharedAudioStream(0x0004_0000,480,mix,None)}
+                    .map_err(at("comparison InitializeSharedAudioStream"))?;
+                unsafe {client.SetEventHandle(windows::Win32::Foundation::HANDLE(ev.0))}
+                    .map_err(at("comparison SetEventHandle"))?;
+                Ok(())
+            })();
+            unsafe {windows::Win32::System::Com::CoTaskMemFree(Some(mix.cast()))};
+            result?;
+        } else {
+            // AUTOCONVERTPCM | SRC_DEFAULT_QUALITY, shared mode only.
+            unsafe {client.Initialize(AUDCLNT_SHAREMODE_SHARED,0x8800_0000,1_000_000,0,ptr,None)}
+                .map_err(at("comparison Initialize 48k stereo float"))?;
+        }
+        let capacity=unsafe {client.GetBufferSize()}.map_err(at("comparison capacity"))?;
+        println!("FAIR_STREAM direction={direction} event={} capacity_frames={capacity}",event.is_some());
         Ok(client)
     }
 
-    pub fn compare_loopback(render_name:&str,capture_name:&str)->Result<(),String> {
+    pub fn compare_loopback(render_name:&str,capture_name:&str,profile:&str)->Result<(),String> {
+        if !matches!(profile,"polling"|"event10"|"event20"){return Err("unknown comparison profile".into());}
+        let event_mode=profile!="polling";
+        let render_event=if event_mode {Some(RenderEvent::new()?)} else {None};
+        let capture_event=if event_mode {Some(RenderEvent::new()?)} else {None};
         let (_,out)=endpoint(eRender,render_name)?;
         let (_,input)=endpoint(eCapture,capture_name)?;
-        let rc=comparison_stream(&out)?;
-        let cc=comparison_stream(&input)?;
+        let rc=comparison_stream(&out,render_event.as_ref(),"render")?;
+        let cc=comparison_stream(&input,capture_event.as_ref(),"capture")?;
+        let _mmcss=if event_mode {Some(Mmcss::audio()?)} else {None};
         let render:IAudioRenderClient=unsafe {rc.GetService()}.map_err(at("render service"))?;
         let capture:IAudioCaptureClient=unsafe {cc.GetService()}.map_err(at("capture service"))?;
         let cap=unsafe {rc.GetBufferSize()}.map_err(at("render capacity"))?;
-        let target=480u32;
+        let target=if profile=="event20"{960u32}else{480u32};
+        println!("FAIR_PROFILE profile={profile} queue_target_frames={target} mmcss={event_mode}");
         if cap<target{return Err("comparison render capacity too small".into());}
         let mut frame=0u64;
         let amplitude=0.18f32;
@@ -637,6 +677,7 @@ mod wasapi {
         let (mut count_sent,mut missing,mut wrong,mut flags_count)=(0u64,0u64,0u64,0u64);
         let (mut monitored,mut silent_run,mut max_silent)=(0u64,0u64,0u64);
         let mut previous_marker=false;
+        let mut event_timeouts=0u64;
         while start.elapsed()<Duration::from_secs(85) && (count_sent<60 || sent.is_some()) {
             loop {
                 let mut data=std::ptr::null_mut();
@@ -691,15 +732,22 @@ mod wasapi {
                 }
                 unsafe {render.ReleaseBuffer(frames,0)}.map_err(at("render release"))?;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            if let (Some(re),Some(ce))=(&render_event,&capture_event){
+                let handles=[re.0,ce.0];
+                match unsafe {WaitForMultipleObjects(2,handles.as_ptr(),0,100)} {
+                    0|1=>{},
+                    258=>{event_timeouts+=1;},
+                    _=>return Err(format!("comparison wait: {}",std::io::Error::last_os_error())),
+                }
+            }else{std::thread::sleep(Duration::from_millis(1));}
         }
         unsafe {rc.Stop()}.map_err(at("render stop"))?;
         unsafe {cc.Stop()}.map_err(at("capture stop"))?;
         if sent.is_some(){missing+=1;}
         measures.sort_by(|a,b|a.total_cmp(b));
         let p=|q:f64| if measures.is_empty(){f64::NAN}else{measures[((measures.len()-1) as f64*q).ceil() as usize]};
-        println!("COMPARE_RESULT render={render_name:?} capture={capture_name:?} sent={count_sent} received={} missing={missing} wrong_marker_frames={wrong} capture_discontinuities={flags_count} monitored_seconds={:.3} max_near_silence_ms={:.3} min_ms={:.3} median_ms={:.3} p95_ms={:.3} max_ms={:.3}",measures.len(),monitored as f64/48000.0,max_silent as f64/48.0,p(0.0),p(0.5),p(0.95),p(1.0));
-        if count_sent!=60 || measures.len()!=60 || missing!=0 || wrong!=0 || flags_count!=0 || monitored<45*48000 || max_silent>240 {
+        println!("COMPARE_RESULT profile={profile} event_timeouts={event_timeouts} render={render_name:?} capture={capture_name:?} sent={count_sent} received={} missing={missing} wrong_marker_frames={wrong} capture_discontinuities={flags_count} monitored_seconds={:.3} max_near_silence_ms={:.3} min_ms={:.3} median_ms={:.3} p95_ms={:.3} max_ms={:.3}",measures.len(),monitored as f64/48000.0,max_silent as f64/48.0,p(0.0),p(0.5),p(0.95),p(1.0));
+        if count_sent!=60 || measures.len()!=60 || missing!=0 || wrong!=0 || flags_count!=0 || monitored<45*48000 || max_silent>240 || event_timeouts!=0 {
             return Err("loopback comparison integrity or continuity failed".into());
         }
         Ok(())

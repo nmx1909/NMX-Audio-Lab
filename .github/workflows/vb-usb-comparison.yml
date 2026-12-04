@@ -6,7 +6,7 @@ permissions:
 jobs:
   benchmark:
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - name: Fetch pinned upstream and build benchmark
@@ -73,7 +73,7 @@ jobs:
           Get-Content results/vb-endpoints.txt
           if (!$ready) { throw 'VB endpoints absent; vendor-required reboot may be necessary. Hosted runner cannot reliably resume after reboot.' }
           Write-Host 'VB endpoints available; results provisional because vendor requires reboot after installation.'
-      - name: Measure both complete loopbacks and USB direct ingress
+      - name: Matched loopback profiles in counterbalanced order
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -117,26 +117,46 @@ jobs:
               Get-Content "results/$name.err"
             }
           }
-          Measure-Probe 'vb-loopback' @('compare-loopback','--render','"CABLE Input (VB-Audio Virtual Cable)"','--capture','"CABLE Output (VB-Audio Virtual Cable)"') $null
-          $server = Start-Process -FilePath $probe -ArgumentList @('serve','--devices','2x2#A','--attach','--seconds','300','--stop-file','stop-comparison.txt') -RedirectStandardOutput results/usb-server.txt -RedirectStandardError results/usb-server.err -PassThru
-          try {
-            $ready=$false
-            for ($i=0;$i -lt 60;$i++) {
-              if ($server.HasExited) {throw 'USB server exited'}
-              $listing = & $probe list | Out-String
-              if ($listing -match 'render: .*Probe 2x2#A' -and $listing -match 'capture: .*Probe 2x2#A' -and (Select-String results/usb-server.txt -Pattern '^ready' -Quiet)) {$ready=$true;break}
-              Start-Sleep 1
-            }
-            $listing | Set-Content results/usb-endpoints.txt
-            if (!$ready) {throw 'USB comparison endpoint missing'}
-            Measure-Probe 'usb-loopback' @('compare-loopback','--render','"Probe 2x2#A"','--capture','"Probe 2x2#A"') $server
-          } finally {
-            New-Item stop-comparison.txt -ItemType File -Force | Out-Null
-            if (!$server.WaitForExit(30000)) {Stop-Process -Id $server.Id -Force}
-            Get-Content results/usb-server.txt
-            Get-Content results/usb-server.err
+          # Each profile is repeated in opposite provider order. Both providers
+          # are installed on this runner, and the USB server is stopped while VB is tested.
+          function Measure-VB($mode,$round) {
+            Measure-Probe "vb-$mode-r$round" @('compare-loopback','--render','"CABLE Input (VB-Audio Virtual Cable)"','--capture','"CABLE Output (VB-Audio Virtual Cable)"','--profile',$mode) $null
           }
-          Measure-Probe 'usb-direct' @('serve','--devices','2x2#A','--attach','--compare-direct') $null
+          function Measure-USB($mode,$round) {
+            Remove-Item stop-comparison.txt -ErrorAction SilentlyContinue
+            $server = Start-Process -FilePath $probe -ArgumentList @('serve','--devices','2x2#A','--attach','--seconds','300','--stop-file','stop-comparison.txt') -RedirectStandardOutput "results/usb-server-$mode-r$round.txt" -RedirectStandardError "results/usb-server-$mode-r$round.err" -PassThru
+            try {
+              $ready=$false
+              for ($i=0;$i -lt 60;$i++) {
+                if ($server.HasExited) {throw 'USB server exited'}
+                $listing = & $probe list | Out-String
+                if ($listing -match 'render: .*Probe 2x2#A' -and $listing -match 'capture: .*Probe 2x2#A' -and (Select-String "results/usb-server-$mode-r$round.txt" -Pattern '^ready' -Quiet)) {$ready=$true;break}
+                Start-Sleep 1
+              }
+              $listing | Set-Content "results/usb-endpoints-$mode-r$round.txt"
+              if (!$ready) {throw 'USB comparison endpoint missing'}
+              Measure-Probe "usb-$mode-r$round" @('compare-loopback','--render','"Probe 2x2#A"','--capture','"Probe 2x2#A"','--profile',$mode) $server
+            } finally {
+              New-Item stop-comparison.txt -ItemType File -Force | Out-Null
+              if (!$server.WaitForExit(30000)) {Stop-Process -Id $server.Id -Force; throw 'USB server did not cleanly stop'}
+              Get-Content "results/usb-server-$mode-r$round.txt"
+              Get-Content "results/usb-server-$mode-r$round.err"
+            }
+          }
+          foreach ($mode in @('polling','event10','event20')) {
+            foreach ($round in @(1,2)) {
+              if ($round -eq 1) {
+                try { Measure-VB $mode $round } catch {$failed.Add("VB ${mode} r${round}: $_")}
+                Start-Sleep 3
+                try { Measure-USB $mode $round } catch {$failed.Add("USB ${mode} r${round}: $_")}
+              } else {
+                try { Measure-USB $mode $round } catch {$failed.Add("USB ${mode} r${round}: $_")}
+                Start-Sleep 3
+                try { Measure-VB $mode $round } catch {$failed.Add("VB ${mode} r${round}: $_")}
+              }
+              Start-Sleep 3
+            }
+          }
           if ($failed.Count) {throw ($failed -join '; ')}
       - uses: actions/upload-artifact@v4
         if: always()
